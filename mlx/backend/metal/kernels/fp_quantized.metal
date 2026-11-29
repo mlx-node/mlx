@@ -210,7 +210,10 @@ instantiate_qmv_fast_narrow(bfloat16_t)
   instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, has_global_scale, 2, 16) \
   instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, has_global_scale, 3, 16) \
   instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, has_global_scale, 4, 16) \
-  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, has_global_scale, 5, 16)
+  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, has_global_scale, 5, 16) \
+  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, has_global_scale, 6, 16) \
+  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, has_global_scale, 7, 16) \
+  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, has_global_scale, 8, 16)
 
 ///////////////////////////////////////////////////////////////////////////////
 // fp_qmv_mma
