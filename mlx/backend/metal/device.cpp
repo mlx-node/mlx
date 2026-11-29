@@ -447,6 +447,22 @@ void CommandEncoder::add_temporary(array arr) {
   temporaries_.push_back(std::move(arr));
 }
 
+void CommandEncoder::retain_inputs(const array& arr) {
+  const void* out_data = arr.data_shared_ptr().get();
+  for (const auto& in : arr.inputs()) {
+    const auto& p = in.data_shared_ptr();
+    if (p.get() != out_data) {
+      pending_retained_.insert(p);
+    }
+  }
+  for (const auto& s : arr.siblings()) {
+    const auto& p = s.data_shared_ptr();
+    if (p.get() != out_data) {
+      pending_retained_.insert(p);
+    }
+  }
+}
+
 void CommandEncoder::add_temporaries(std::vector<array> arrays) {
   temporaries_.insert(
       temporaries_.end(),
@@ -607,11 +623,17 @@ void CommandEncoder::commit(std::function<void()> completion) {
     throw std::runtime_error(
         "[metal::CommandEncoder] Unable to make a command buffer.");
   }
+  // Flush accumulated buffer retention in one completed-handler instead of
+  // the per-eval handlers gpu::eval used to attach.
+  auto retained = std::move(pending_retained_);
+  pending_retained_.clear();
   buffer_->addCompletedHandler(
       [&error_ = error_,
+       retained = std::move(retained),
        wait_events = std::move(wait_events_),
        signal_events = std::move(signal_events_),
        completion = std::move(completion)](MTL::CommandBuffer* cbuf) mutable {
+        retained.clear();
         if (completion) {
           completion();
         }

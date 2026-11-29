@@ -44,21 +44,10 @@ void eval(array& arr) {
     debug_set_primitive_buffer_label(command_buffer, arr.primitive());
     arr.primitive().eval_gpu(arr.inputs(), outputs);
   }
-
-  // Use a std::vector backed unordered_set, which is effient to insert/erase,
-  // and cheap to move.
-  SmallUnorderedSet<std::shared_ptr<array::Data>, 0> buffers;
-
-  for (auto& in : arr.inputs()) {
-    buffers.insert(in.data_shared_ptr());
-  }
-  for (auto& s : arr.siblings()) {
-    buffers.insert(s.data_shared_ptr());
-  }
-  // Remove the output if it was donated to by an input
-  if (auto it = buffers.find(arr.data_shared_ptr()); it != buffers.end()) {
-    buffers.erase(it);
-  }
+  // Accumulate into the encoder — one completed-handler per commit retains
+  // all input/sibling storage (previously each eval built a set and
+  // attached its own ObjC block).
+  encoder.retain_inputs(arr);
 
 #ifndef NDEBUG
   encoder.verify_graph(arr.primitive().name(), arr.inputs(), outputs);
@@ -67,12 +56,7 @@ void eval(array& arr) {
   if (encoder.needs_commit()) {
     encoder.end_encoding();
     scheduler::notify_new_task(s);
-    encoder.commit([s, buffers = std::move(buffers)]() {
-      scheduler::notify_task_completion(s);
-    });
-  } else {
-    command_buffer->addCompletedHandler(
-        [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
+    encoder.commit([s]() { scheduler::notify_task_completion(s); });
   }
 }
 
