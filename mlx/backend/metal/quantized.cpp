@@ -1,5 +1,7 @@
 // Copyright © 2023-2026 Apple Inc.
 
+#include <cstdlib>
+
 #include "mlx/backend/common/quantized.h"
 #include "mlx/backend/common/broadcasting.h"
 #include "mlx/backend/common/compiled.h"
@@ -565,8 +567,10 @@ void qmv_wide(
     const std::string& mode) {
   // vecs_per_tg is the per-threadgroup input-vector tile. Each tile re-reads
   // the weights, and the affine kernel keeps every streamed vector in
-  // registers, so use one tile up to the widest tile that still fits.
-  int tile_cap = mode == "affine" ? 8 : 5;
+  // registers, so use one tile up to the widest tile that still fits. For fp
+  // modes, allow single tiles up to 8 on large-N projections where threadgroup
+  // parallelism is already saturated by the row dimension.
+  int tile_cap = (mode == "affine" || N >= 2048) ? 8 : 5;
   int n_tiles = (M + tile_cap - 1) / tile_cap;
   int vecs_per_tg = (M + n_tiles - 1) / n_tiles;
 
@@ -2442,6 +2446,16 @@ void dispatch_qmv(
       mode);
 }
 
+static inline int get_qmm_splitk_min_m_override() {
+  if (const char* e = std::getenv("MLX_QMM_SPLITK_MIN_M")) {
+    int v = std::atoi(e);
+    if (v > 0) {
+      return v;
+    }
+  }
+  return 0;
+}
+
 // Routes a product with transposed quantized weights by its number of rows.
 void dispatch_qmm_t(
     const array& x,
@@ -2459,56 +2473,60 @@ void dispatch_qmm_t(
     metal::Device& d,
     const Stream& s,
     QuantizationMode qmode) {
-  int vector_limit = get_qmv_batch_limit(K, N, d);
+  int override_min_m = get_qmm_splitk_min_m_override();
+  int vector_limit =
+      override_min_m > 0 ? override_min_m : get_qmv_batch_limit(K, N, d);
   auto mode = quantization_mode_to_string(qmode);
 
-  // For few rows use qmv_mma when N/K is large enough.
-  if (non_batched && (M <= 16) &&
-      use_qmv_mma(x, w, scales, qmode, group_size, bits, M, N, K, d)) {
-    qmv_mma(
-        x,
-        w,
-        scales,
-        biases,
-        global_scale,
-        out,
-        group_size,
-        bits,
-        M,
-        N,
-        K,
-        d,
-        s,
-        mode);
-    return;
-  }
+  if (override_min_m <= 0) {
+    // For few rows use qmv_mma when N/K is large enough.
+    if (non_batched && (M <= 16) &&
+        use_qmv_mma(x, w, scales, qmode, group_size, bits, M, N, K, d)) {
+      qmv_mma(
+          x,
+          w,
+          scales,
+          biases,
+          global_scale,
+          out,
+          group_size,
+          bits,
+          M,
+          N,
+          K,
+          d,
+          s,
+          mode);
+      return;
+    }
 
-  // For affine weights use int8 MMAs when output is large enough.
-  if (non_batched && (qmode == QuantizationMode::Affine) &&
-      use_qmm_int_nax(x, M, N, K, group_size, bits)) {
-    qmm_int_nax(x, w, scales, *biases, out, group_size, bits, M, N, K, d, s);
-    return;
-  }
+    // For affine weights use int8 MMAs when output is large enough.
+    if (non_batched && (qmode == QuantizationMode::Affine) &&
+        use_qmm_int_nax(x, M, N, K, group_size, bits)) {
+      qmm_int_nax(x, w, scales, *biases, out, group_size, bits, M, N, K, d, s);
+      return;
+    }
 
-  // For mid rows use NAX qmm when output is large enough.
-  if (non_batched && (M >= 8) && (M < vector_limit) && (M * N >= 16384) &&
-      use_qmm_nax_splitk(x, M, N, K, group_size)) {
-    qmm_splitk_nax(
-        x,
-        w,
-        scales,
-        biases,
-        global_scale,
-        out,
-        group_size,
-        bits,
-        M,
-        N,
-        K,
-        d,
-        s,
-        mode);
-    return;
+    // For mid rows use NAX qmm when output is large enough.
+    if (non_batched && (M >= 8) && (M < vector_limit) && (M * N >= 16384) &&
+        use_qmm_nax_splitk(x, M, N, K, group_size)) {
+      qmm_splitk_nax(
+          x,
+          w,
+          scales,
+          biases,
+          global_scale,
+          out,
+          group_size,
+          bits,
+          M,
+          N,
+          K,
+          d,
+          s,
+          mode);
+      return;
+    }
   }
 
   // It is a matrix matrix product.
@@ -2624,10 +2642,12 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
+  int override_min_m = get_qmm_splitk_min_m_override();
+  int vector_limit = override_min_m > 0 ? override_min_m : 4;
   auto mode = quantization_mode_to_string(mode_);
 
   // It is a matrix matrix product.
-  if (M >= 4) {
+  if (M >= vector_limit) {
     qmm(x,
         w,
         scales,
