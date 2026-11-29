@@ -2299,7 +2299,12 @@ template <typename T, int group_size, int bits>
     const constant int& K [[buffer(3)]],
     uint2 tid [[thread_position_in_grid]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
+  static_assert(
+      metal::is_same_v<T, bfloat16_t> || metal::is_same_v<T, half>,
+      "affine_quantize_rows expects bfloat16_t or half");
   constexpr short lanes = group_size / 8;
+  constexpr ushort exp_mask =
+      metal::is_same_v<T, bfloat16_t> ? ushort(0x7f80u) : ushort(0x7c00u);
   const int k = tid.x * 8;
   const bool valid = k < K;
   const int64_t offset = tid.y * static_cast<int64_t>(K) + k;
@@ -2308,25 +2313,37 @@ template <typename T, int group_size, int bits>
   const vec<T, 8> v =
       valid ? *(const device vec<T, 8>*)(x + offset) : vec<T, 8>(0);
   float amax = 0;
+  uint nonfinite = 0;
   STEEL_PRAGMA_UNROLL
   for (short j = 0; j < 8; j++) {
+    nonfinite |= uint((as_type<ushort>(v[j]) & exp_mask) == exp_mask);
     amax = max(amax, abs(float(v[j])));
   }
   STEEL_PRAGMA_UNROLL
   for (short o = 1; o < lanes; o *= 2) {
     amax = max(amax, simd_shuffle_xor(amax, ushort(o)));
+    nonfinite |= simd_shuffle_xor(nonfinite, ushort(o));
   }
 
-  const float inv = amax > 0 ? 127.0f / amax : 0.0f;
-  char4 lo, hi;
+  // Floor amax at 2^-100 so 127/amax stays finite and subnormals code as 0.
+  // Propagate any NaN/Inf via a bit-constructed quiet NaN scale/sum (metal::max
+  // returns the finite operand on NaN, and fast-math may fold isfinite()).
+  const bool has_nonfinite = nonfinite != 0;
+  const bool valid_scale = !has_nonfinite && amax > 0x1p-100f;
+  char4 lo(0), hi(0);
   int qsum = 0;
-  STEEL_PRAGMA_UNROLL
-  for (short j = 0; j < 4; j++) {
-    const short l = bits == 4 ? 2 * j : j;
-    const short h = bits == 4 ? 2 * j + 1 : 4 + j;
-    lo[j] = static_cast<char>(rint(float(v[l]) * inv));
-    hi[j] = static_cast<char>(rint(float(v[h]) * inv));
-    qsum += lo[j] + hi[j];
+  if (valid_scale) {
+    const float inv = metal::precise::divide(127.0f, amax);
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < 4; j++) {
+      const short l = bits == 4 ? 2 * j : j;
+      const short h = bits == 4 ? 2 * j + 1 : 4 + j;
+      lo[j] = static_cast<char>(
+          metal::clamp(metal::rint(float(v[l]) * inv), -127.0f, 127.0f));
+      hi[j] = static_cast<char>(
+          metal::clamp(metal::rint(float(v[h]) * inv), -127.0f, 127.0f));
+      qsum += lo[j] + hi[j];
+    }
   }
   STEEL_PRAGMA_UNROLL
   for (short o = 1; o < lanes; o *= 2) {
@@ -2338,16 +2355,22 @@ template <typename T, int group_size, int bits>
 
   xq[offset / 8] = uint2(as_type<uint>(lo), as_type<uint>(hi));
   if (simd_lid % lanes == 0) {
-    const float scale = amax / 127.0f;
+    const float qnan = as_type<float>(0x7fc00000u);
+    const float scale = has_nonfinite
+        ? qnan
+        : (valid_scale ? metal::precise::divide(amax, 127.0f) : 0.0f);
     const int K_g = K / group_size;
     const int g = k / group_size;
     xs += tid.y * 2 * static_cast<int64_t>(K_g);
     xs[g] = scale;
-    const float sum = scale * qsum;
+    const float sum = has_nonfinite ? qnan : scale * float(qsum);
     const T sum_hi = static_cast<T>(sum);
+    const bool sum_hi_finite = (as_type<ushort>(sum_hi) & exp_mask) != exp_mask;
     device T* xt = (device T*)(xs + K_g);
     xt[g] = sum_hi;
-    xt[K_g + g] = static_cast<T>(sum - float(sum_hi));
+    xt[K_g + g] = has_nonfinite
+        ? sum_hi
+        : (sum_hi_finite ? static_cast<T>(sum - float(sum_hi)) : T(0));
   }
 }
 
