@@ -46,10 +46,16 @@ class MLX_API Scheduler {
   // Block the caller when too many tasks or too much memory is in flight.
   // Commits the GPU streams in open_streams first so that tasks can finish.
   void wait_for_capacity(const std::set<Stream>& open_streams);
+  void wait_for_capacity(
+      const std::set<Stream>& open_streams,
+      size_t& task_waits,
+      size_t& memory_waits,
+      double& wait_ms);
 
  private:
   friend Stream mlx::core::new_stream(Device d);
 
+  void commit_and_wait(const std::set<Stream>& open_streams);
   StreamThread& get_thread(Stream s);
 
   std::atomic<int> n_active_tasks_{0};
@@ -90,6 +96,15 @@ inline void notify_task_completion(const Stream& stream) {
 
 inline void wait_for_capacity(const std::set<Stream>& open_streams) {
   scheduler().wait_for_capacity(open_streams);
+}
+
+inline void wait_for_capacity(
+    const std::set<Stream>& open_streams,
+    size_t& task_waits,
+    size_t& memory_waits,
+    double& wait_ms) {
+  scheduler().wait_for_capacity(
+      open_streams, task_waits, memory_waits, wait_ms);
 }
 
 } // namespace mlx::core::scheduler
