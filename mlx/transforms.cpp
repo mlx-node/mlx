@@ -1,6 +1,9 @@
 // Copyright © 2023-2024 Apple Inc.
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <future>
 #include <numeric>
@@ -144,6 +147,17 @@ int& detail::InBackward::counter() {
 }
 
 array eval_impl(std::vector<array> outputs, bool async) {
+  static const bool trace = [] {
+    const char* v = std::getenv("MLX_METAL_COMMAND_TRACE");
+    return v && std::atoi(v) >= 1;
+  }();
+  const auto trace_start = trace ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
+  const size_t trace_outputs = outputs.size();
+  size_t trace_primitives = 0;
+  size_t trace_task_waits = 0;
+  size_t trace_memory_waits = 0;
+  double trace_wait_ms = 0;
   std::deque<array> tape;
 
   // Make an effort to choose a good output stream, and only create the default
@@ -301,6 +315,9 @@ array eval_impl(std::vector<array> outputs, bool async) {
     while (!tape.empty()) {
       auto arr = std::move(tape.back());
       tape.pop_back();
+      if (trace) {
+        ++trace_primitives;
+      }
 
       auto stream = arr.primitive().stream();
       open_streams.insert(stream);
@@ -348,7 +365,12 @@ array eval_impl(std::vector<array> outputs, bool async) {
       }
 #endif
 
-      scheduler::wait_for_capacity(open_streams);
+      if (trace) {
+        scheduler::wait_for_capacity(
+            open_streams, trace_task_waits, trace_memory_waits, trace_wait_ms);
+      } else {
+        scheduler::wait_for_capacity(open_streams);
+      }
 
       auto maybe_update_fence =
           [&fences, &needs_fence, stream](const array& a) {
@@ -420,6 +442,25 @@ array eval_impl(std::vector<array> outputs, bool async) {
     }
   }
 
+  if (trace) {
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - trace_start)
+            .count();
+    fprintf(
+        stderr,
+        "[mlx-evaluation] {\"stream\":%d,\"async\":%s,\"outputs\":%zu,"
+        "\"primitives\":%zu,\"hostSpanMs\":%.6f,\"backpressureSpanMs\":%.6f,"
+        "\"taskWaitSections\":%zu,\"memoryWaitSections\":%zu}\n",
+        stream.index,
+        async ? "true" : "false",
+        trace_outputs,
+        trace_primitives,
+        elapsed_ms,
+        trace_wait_ms,
+        trace_task_waits,
+        trace_memory_waits);
+  }
   return synchronizer;
 }
 
