@@ -447,6 +447,28 @@ void CommandEncoder::add_temporary(array arr) {
   temporaries_.push_back(std::move(arr));
 }
 
+void CommandEncoder::retain_inputs(const array& arr) {
+  const void* out_data = arr.data_shared_ptr().get();
+  for (const auto& in : arr.inputs()) {
+    const auto& p = in.data_shared_ptr();
+    if (p.get() != out_data) {
+      pending_retained_.insert(p);
+    }
+  }
+  for (const auto& s : arr.siblings()) {
+    const auto& p = s.data_shared_ptr();
+    if (p.get() != out_data) {
+      pending_retained_.insert(p);
+    }
+  }
+}
+
+void CommandEncoder::retain_buffer(MTL::Buffer* buf) {
+  if (buf) {
+    pending_retained_buffers_.push_back(NS::RetainPtr(buf));
+  }
+}
+
 void CommandEncoder::add_temporaries(std::vector<array> arrays) {
   temporaries_.insert(
       temporaries_.end(),
@@ -612,16 +634,25 @@ void CommandEncoder::commit(std::function<void()> completion) {
   }
   struct Done {
     Error* error;
+    std::unordered_set<std::shared_ptr<array::Data>> retained;
+    std::vector<NS::SharedPtr<MTL::Buffer>> retained_buffers;
     std::vector<Event> wait_events;
     std::vector<std::tuple<Event, uint64_t>> signal_events;
     std::function<void()> completion;
   };
-  // Allocate before the events move, so a failure keeps them alive. With only
-  // done captured, std::function keeps the handler inline.
+  // Allocate before events and retained buffers move, so a failure keeps them
+  // alive. With only done captured, std::function keeps the handler inline.
   auto done = std::make_shared<Done>(&error_);
   buffer_->addCompletedHandler([done](MTL::CommandBuffer* cbuf) {
-    auto& [error, wait_events, signal_events, completion] = *done;
+    auto& [error,
+           retained,
+           retained_buffers,
+           wait_events,
+           signal_events,
+           completion] = *done;
     auto& error_ = *error;
+    retained.clear();
+    retained_buffers.clear();
     if (completion) {
       completion();
     }
@@ -655,6 +686,11 @@ void CommandEncoder::commit(std::function<void()> completion) {
       }
     }
   });
+  // Flush accumulated buffer retention in one completed-handler instead of
+  // the per-eval handlers gpu::eval used to attach.
+  done->retained = std::move(pending_retained_);
+  pending_retained_.clear();
+  done->retained_buffers.swap(pending_retained_buffers_);
   done->wait_events = std::move(wait_events_);
   done->signal_events = std::move(signal_events_);
   done->completion = std::move(completion);
