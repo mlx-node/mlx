@@ -1,5 +1,6 @@
 // Copyright © 2023-2026 Apple Inc.
 
+#include <chrono>
 #include <future>
 #include <thread>
 
@@ -94,11 +95,7 @@ struct StreamThread {
   }
 };
 
-void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
-  int n = n_active_tasks_.load();
-  if (n <= MAX_ACTIVE_TASKS && !(n > 0 && allocator::over_memory_limit())) {
-    return;
-  }
+void Scheduler::commit_and_wait(const std::set<Stream>& open_streams) {
   // Commit any open streams
   for (auto& s : open_streams) {
     if (s.device == Device::gpu) {
@@ -106,6 +103,7 @@ void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
     }
   }
   // Wait for one task to finish, repeat while memory is above the limit
+  int n;
   do {
     int n_old = n = n_active_tasks_.load();
     while (n_old > 1 && n >= n_old) {
@@ -113,6 +111,34 @@ void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
       n = n_active_tasks_.load();
     }
   } while (n > 0 && allocator::over_memory_limit());
+}
+
+void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
+  int n = n_active_tasks_.load();
+  if (n <= MAX_ACTIVE_TASKS && !(n > 0 && allocator::over_memory_limit())) {
+    return;
+  }
+  commit_and_wait(open_streams);
+}
+
+void Scheduler::wait_for_capacity(
+    const std::set<Stream>& open_streams,
+    size_t& task_waits,
+    size_t& memory_waits,
+    double& wait_ms) {
+  int n = n_active_tasks_.load();
+  bool task_wait = n > MAX_ACTIVE_TASKS;
+  bool mem_wait = n > 0 && allocator::over_memory_limit();
+  if (!task_wait && !mem_wait) {
+    return;
+  }
+  auto wait_start = std::chrono::steady_clock::now();
+  task_waits += task_wait;
+  memory_waits += mem_wait;
+  commit_and_wait(open_streams);
+  wait_ms += std::chrono::duration<double, std::milli>(
+                 std::chrono::steady_clock::now() - wait_start)
+                 .count();
 }
 
 Scheduler::Scheduler() {
