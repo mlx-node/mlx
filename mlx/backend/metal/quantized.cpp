@@ -1130,7 +1130,9 @@ void qmm_nax(
 
 // qmm_int_nax needs about 1.5 output tiles per GPU core (the K split fills the
 // rest), and groups of 64 or more values. Otherwise the fp routes are as fast
-// or faster.
+// or faster. Restrict to bfloat16 because affine_quantize_rows splits group
+// sums into T hi/lo parts; float16 overflows above 65504 (Inf - Inf -> NaN),
+// while bfloat16 covers ~3.4e38.
 bool use_qmm_int_nax(
     const array& x,
     int M,
@@ -1140,8 +1142,8 @@ bool use_qmm_int_nax(
     int bits) {
   if (!config::get("MLX_ENABLE_INT8_QMM", 1) || !metal::is_nax_available() ||
       (bits != 4 && bits != 6 && bits != 8) || (group_size < 64) ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || (K % 64 != 0) ||
-      (N % 64 != 0) || (x.offset() % 16 != 0)) {
+      (x.dtype() != bfloat16) || (K % 64 != 0) || (N % 64 != 0) ||
+      (x.offset() % 16 != 0)) {
     return false;
   }
   int cores = metal::gpu_core_count();
