@@ -87,11 +87,15 @@ CommandEncoder::CaptureContext::CaptureContext(CommandEncoder& enc) : enc(enc) {
 
 CommandEncoder::CaptureContext::~CaptureContext() {
   if (!use_cuda_graphs()) {
-    enc.node_count_++;
+    if (!discard) {
+      enc.node_count_++;
+    }
     return;
   }
 
-  graph.end_capture(enc.stream());
+  if (static_cast<cudaGraph_t>(graph) == nullptr) {
+    graph.end_capture(enc.stream());
+  }
   if (discard) {
     return;
   }
@@ -247,7 +251,6 @@ void CommandEncoder::set_input_array(const array& arr) {
   if (!use_cuda_graphs()) {
     return;
   }
-  bytes_in_graph_ += arr.data_size();
   auto id = reinterpret_cast<std::uintptr_t>(arr.buffer().ptr());
   active_deps_.push_back(id);
 #ifndef NDEBUG
@@ -487,6 +490,23 @@ void CommandEncoder::add_graph_node(
   cudaGraphNode_t node;
   CHECK_CUDA_ERROR(cudaGraphAddChildGraphNode(&node, graph_, NULL, 0, child));
   insert_graph_dependencies(GraphNode{node, subgraph_key});
+}
+
+void CommandEncoder::add_captured_graph_cached(
+    CudaGraph& graph,
+    std::string& cached_key,
+    bool& cached_updatable,
+    bool& has_cached_key) {
+  if (!use_cuda_graphs()) {
+    node_count_++;
+    return;
+  }
+  graph.end_capture(stream_);
+  if (!has_cached_key) {
+    std::tie(cached_key, cached_updatable) = subgraph_to_key(graph);
+    has_cached_key = true;
+  }
+  add_graph_node(graph, cached_key, cached_updatable);
 }
 
 bool CommandEncoder::needs_commit() {

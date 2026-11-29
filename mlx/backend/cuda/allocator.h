@@ -74,6 +74,9 @@ class CudaAllocator : public allocator::Allocator {
 
  private:
   size_t memory_limit_locked();
+  size_t cache_memory_locked() const {
+    return buffer_cache_.cache_size() + host_buffer_cache_.cache_size();
+  }
   void free_cuda_buffer(CudaBuffer* buf);
   void* cuda_malloc_async(size_t size, int device, cudaStream_t stream);
   void
@@ -88,6 +91,7 @@ class CudaAllocator : public allocator::Allocator {
   size_t total_memory_;
   size_t max_pool_size_;
   BufferCache<CudaBuffer> buffer_cache_;
+  BufferCache<CudaBuffer> host_buffer_cache_;
   size_t active_memory_{0};
   size_t peak_memory_{0};
   std::vector<CudaStream> free_streams_;
