@@ -23,6 +23,7 @@
 #include "mlx/backend/metal/event.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/backend/metal/utils.h"
+#include "mlx/config.h"
 #include "mlx/utils.h"
 
 namespace std {
@@ -885,8 +886,11 @@ MTL::ComputeCommandEncoder* CommandEncoder::get_command_encoder() {
       }
       ++trace_encoders_;
     }
-    encoder_ = NS::RetainPtr(
-        buffer_->computeCommandEncoder(MTL::DispatchTypeConcurrent));
+    // Serial dispatch is an opt-in comparison with fixed-graph runtimes.
+    // Keep the usual resource bookkeeping and cross-encoder fences.
+    static const bool serial = config::get("MLX_METAL_SERIAL_ENCODER", 0) == 1;
+    encoder_ = NS::RetainPtr(buffer_->computeCommandEncoder(
+        serial ? MTL::DispatchTypeSerial : MTL::DispatchTypeConcurrent));
     fence_ = NS::TransferPtr(device_.mtl_device()->newFence());
   }
   return encoder_.get();
