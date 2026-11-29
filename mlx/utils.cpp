@@ -350,4 +350,22 @@ iinfo::iinfo(Dtype dtype) : dtype(dtype) {
   });
 }
 
+namespace env {
+
+namespace {
+thread_local int thread_tf32 = -1;
+} // namespace
+
+bool enable_tf32() {
+  return thread_tf32 < 0
+      ? config::get_cached(config::MLX_ENABLE_TF32, "MLX_ENABLE_TF32", 1) != 0
+      : thread_tf32 != 0;
+}
+
+void set_thread_tf32(int mode) {
+  thread_tf32 = mode < 0 ? -1 : (mode != 0 ? 1 : 0);
+}
+
+} // namespace env
+
 } // namespace mlx::core

@@ -189,9 +189,12 @@ inline int max_mb_per_buffer(int default_value) {
       config::MLX_MAX_MB_PER_BUFFER, "MLX_MAX_MB_PER_BUFFER", default_value);
 }
 
-inline bool enable_tf32() {
-  return config::get_cached(config::MLX_ENABLE_TF32, "MLX_ENABLE_TF32", 1);
-}
+// MLX_ENABLE_TF32, unless the calling thread set its own value. The GEMM,
+// quantized and SDPA dispatch reads this on the thread that encodes the op.
+MLX_API bool enable_tf32();
+
+// -1: follow MLX_ENABLE_TF32; 0: true f32 on this thread; 1: TF32 allowed.
+MLX_API void set_thread_tf32(int mode);
 
 } // namespace env
 
