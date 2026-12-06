@@ -77,6 +77,16 @@ const std::vector<std::string>& include_path_args() {
           std::filesystem::exists(include_dir / "cutlass", check_ec);
     };
     auto binary_dir = current_binary_dir();
+#if defined(_WIN32)
+    // NVRTC appends `/cuda/std/...` to include paths; `\\?\` paths get no `/`
+    // normalization, so every lookup under them fails.
+    if (std::wstring dir = binary_dir.native();
+        dir.starts_with(LR"(\\?\UNC\)")) {
+      binary_dir = LR"(\\)" + dir.substr(8);
+    } else if (dir.starts_with(LR"(\\?\)")) {
+      binary_dir = dir.substr(4);
+    }
+#endif
     auto root_dir = binary_dir;
     std::filesystem::path path;
     // 1. Colocated `<binary_dir>/include` (flat npm addon layout, local dev).
