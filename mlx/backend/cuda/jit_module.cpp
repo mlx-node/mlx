@@ -6,13 +6,25 @@
 
 #include "cuda_jit_sources.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <shared_mutex>
 
 #include <fmt/format.h>
 #include <nvrtc.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace mlx::core::cu {
 
@@ -65,27 +77,213 @@ inline const char* cudart_dirname() {
 #endif
 }
 
+#if defined(_WIN32)
+// current_binary_dir() reads the module name in the ANSI code page, which
+// drops characters outside it.
+std::filesystem::path module_dir() {
+  HMODULE module = nullptr;
+  if (GetModuleHandleExW(
+          GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+          reinterpret_cast<LPCWSTR>(&module_dir),
+          &module)) {
+    std::wstring name(MAX_PATH, L'\0');
+    while (DWORD size = GetModuleFileNameW(
+               module, name.data(), static_cast<DWORD>(name.size()))) {
+      if (size < name.size()) {
+        name.resize(size);
+        return std::filesystem::path(name).parent_path();
+      }
+      name.resize(name.size() * 2);
+    }
+  }
+  return current_binary_dir();
+}
+
+std::string narrow(UINT code_page, const std::wstring& wide) {
+  int size = WideCharToMultiByte(
+      code_page,
+      0,
+      wide.data(),
+      static_cast<int>(wide.size()),
+      nullptr,
+      0,
+      nullptr,
+      nullptr);
+  std::string out(std::max(size, 0), '\0');
+  WideCharToMultiByte(
+      code_page,
+      0,
+      wide.data(),
+      static_cast<int>(wide.size()),
+      out.data(),
+      size,
+      nullptr,
+      nullptr);
+  return out;
+}
+
+std::wstring widen(const std::string& ansi) {
+  int size = MultiByteToWideChar(
+      CP_ACP, 0, ansi.data(), static_cast<int>(ansi.size()), nullptr, 0);
+  std::wstring out(std::max(size, 0), L'\0');
+  MultiByteToWideChar(
+      CP_ACP, 0, ansi.data(), static_cast<int>(ansi.size()), out.data(), size);
+  return out;
+}
+
+std::wstring strip_prefix(const std::wstring& path) {
+  if (path.starts_with(LR"(\\?\UNC\)")) {
+    return LR"(\\)" + path.substr(8);
+  }
+  if (path.starts_with(LR"(\\?\)") && path.size() > 5 && path[5] == L':') {
+    return path.substr(4);
+  }
+  return path;
+}
+#endif
+
+// The --include-path value for `dir`, or nullopt with `why` set. NVRTC reads
+// it in the ANSI code page and appends `/<header>` without normalizing `\\?\`
+// paths, so on Windows it must be a plain drive or UNC path in that code page
+// under which the deepest header opens.
+std::optional<std::string> nvrtc_path(
+    const std::filesystem::path& dir,
+    [[maybe_unused]] std::string& why) {
+#if defined(_WIN32)
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const std::wstring original = dir.wstring();
+  std::wstring deepest;
+  for (fs::recursive_directory_iterator
+           it(dir, fs::directory_options::skip_permission_denied, ec),
+       end;
+       !ec && it != end;
+       it.increment(ec)) {
+    if (it->is_regular_file(ec) &&
+        it->path().wstring().size() > deepest.size()) {
+      deepest = it->path().wstring();
+    }
+  }
+  std::wstring header =
+      deepest.substr(std::min(deepest.size(), original.size()));
+  std::replace(header.begin(), header.end(), L'\\', L'/');
+  if (!header.empty() && header[0] != L'/') {
+    header.insert(header.begin(), L'/');
+  }
+
+  std::wstring dos = original;
+  if (dos.starts_with(LR"(\\?\)") && strip_prefix(dos) == dos) {
+    // A volume GUID path: ask for its drive-letter or UNC form.
+    dos.clear();
+    HANDLE file = CreateFileW(
+        original.c_str(),
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+      std::wstring final_path(32768, L'\0');
+      DWORD size = GetFinalPathNameByHandleW(
+          file,
+          final_path.data(),
+          static_cast<DWORD>(final_path.size()),
+          FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+      CloseHandle(file);
+      if (size > 0 && size < final_path.size()) {
+        dos = final_path.substr(0, size);
+      }
+    }
+  }
+  std::vector<std::wstring> forms;
+  if (!dos.empty()) {
+    forms.push_back(strip_prefix(dos));
+    if (DWORD size = GetShortPathNameW(dos.c_str(), nullptr, 0)) {
+      std::wstring alias(size, L'\0');
+      alias.resize(GetShortPathNameW(dos.c_str(), alias.data(), size));
+      alias = strip_prefix(alias);
+      if (!alias.empty() && alias != forms[0]) {
+        forms.push_back(alias);
+      }
+    }
+  }
+
+  std::vector<std::string> reasons;
+  if (forms.empty()) {
+    reasons.push_back("it has no drive-letter or UNC path");
+  }
+  for (const auto& form : forms) {
+    std::string ansi = narrow(CP_ACP, form);
+    if (widen(ansi) != form) {
+      reasons.push_back(
+          fmt::format(
+              "{} is not representable in code page {}",
+              narrow(CP_UTF8, form),
+              GetACP()));
+    } else if (
+        !header.empty() &&
+        GetFileAttributesW((form + header).c_str()) ==
+            INVALID_FILE_ATTRIBUTES) {
+      reasons.push_back(
+          fmt::format(
+              "{}{} ({} characters) does not open",
+              narrow(CP_UTF8, form),
+              narrow(CP_UTF8, header),
+              form.size() + header.size()));
+    } else if (!fs::equivalent(dir, fs::path(form), ec)) {
+      reasons.push_back(
+          fmt::format(
+              "{} is not the same folder (error {})",
+              narrow(CP_UTF8, form),
+              ec.value()));
+    } else {
+      return ansi;
+    }
+  }
+  if (forms.size() == 1) {
+    reasons.push_back("there is no shorter 8.3 name");
+  }
+  why = fmt::format(
+      "NVRTC cannot open the headers in {}: ", narrow(CP_UTF8, original));
+  for (size_t i = 0; i < reasons.size(); ++i) {
+    why += (i ? "; " : "") + reasons[i];
+  }
+  return std::nullopt;
+#else
+  return dir.string();
+#endif
+}
+
 // Return the --include-path args used for invoking NVRTC.
 const std::vector<std::string>& include_path_args() {
   static std::vector<std::string> cached_args = []() {
     std::vector<std::string> args;
     std::error_code ec;
+    // A folder NVRTC cannot open throws, except a CCCL root, which falls
+    // through to the next one.
+    auto add = [&args](const std::filesystem::path& dir, bool required) {
+      std::string why;
+      if (auto path = nvrtc_path(dir, why)) {
+        args.push_back(fmt::format("--include-path={}", *path));
+        return true;
+      }
+      if (required) {
+        throw std::runtime_error(why);
+      }
+      return false;
+    };
     // Add path to bundled headers.
     auto has_bundled_headers = [](const std::filesystem::path& include_dir) {
       std::error_code check_ec;
       return std::filesystem::exists(include_dir / "cccl", check_ec) ||
           std::filesystem::exists(include_dir / "cutlass", check_ec);
     };
-    auto binary_dir = current_binary_dir();
 #if defined(_WIN32)
-    // NVRTC appends `/cuda/std/...` to include paths; `\\?\` paths get no `/`
-    // normalization, so every lookup under them fails.
-    if (std::wstring dir = binary_dir.native();
-        dir.starts_with(LR"(\\?\UNC\)")) {
-      binary_dir = LR"(\\)" + dir.substr(8);
-    } else if (dir.starts_with(LR"(\\?\)")) {
-      binary_dir = dir.substr(4);
-    }
+    auto binary_dir = module_dir();
+#else
+    auto binary_dir = current_binary_dir();
 #endif
     auto root_dir = binary_dir;
     std::filesystem::path path;
@@ -126,7 +324,7 @@ const std::vector<std::string>& include_path_args() {
       path = root_dir / "include";
     }
     if (std::filesystem::exists(path, ec)) {
-      args.push_back(fmt::format("--include-path={}", path.string()));
+      add(path, true);
     }
     // Add path to CCCL headers.
     bool has_cccl = false;
@@ -135,8 +333,7 @@ const std::vector<std::string>& include_path_args() {
       path = cccl_dir();
     }
     if (std::filesystem::exists(path, ec)) {
-      args.push_back(fmt::format("--include-path={}", path.string()));
-      has_cccl = true;
+      has_cccl = add(path, false);
     }
     // Add path to CUDA runtime headers, try local-installed python package
     // first and then system-installed headers.
@@ -156,10 +353,9 @@ const std::vector<std::string>& include_path_args() {
             "variable CUDA_HOME or CUDA_PATH.");
       }
     }
-    args.push_back(fmt::format("--include-path={}", path.string()));
+    add(path, true);
     if (!has_cccl && std::filesystem::exists(path / "cccl", ec)) {
-      args.push_back(
-          fmt::format("--include-path={}", (path / "cccl").string()));
+      add(path / "cccl", false);
     }
     return args;
   }();
