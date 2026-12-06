@@ -162,10 +162,11 @@ std::wstring extended(const std::filesystem::path& path) {
 }
 
 // The longest file path under `dir`, relative to it, or nullopt when the walk
-// fails. A walk also records each direct subfolder, so a CCCL folder inside a
-// walked include folder is not walked again.
-std::optional<std::wstring> deepest_file(const std::wstring& dir) {
-  static std::map<std::wstring, std::optional<std::wstring>> walked;
+// fails or finds no file. A walk also records each direct subfolder, so a CCCL
+// folder inside a walked include folder is not walked again.
+std::optional<std::wstring> deepest_file(
+    const std::wstring& dir,
+    std::map<std::wstring, std::optional<std::wstring>>& walked) {
   if (auto it = walked.find(dir); it != walked.end()) {
     return it->second;
   }
@@ -192,7 +193,7 @@ std::optional<std::wstring> deepest_file(const std::wstring& dir) {
       }
     }
   }
-  if (ec) {
+  if (ec || found[dir].empty()) {
     return walked[dir] = std::nullopt;
   }
   for (auto& [folder, file] : found) {
@@ -208,12 +209,24 @@ std::optional<std::wstring> deepest_file(const std::wstring& dir) {
 std::optional<std::filesystem::path> env_path(const char* name) {
 #if defined(_WIN32)
   std::wstring key = std::filesystem::path(name).wstring();
-  DWORD size = GetEnvironmentVariableW(key.c_str(), nullptr, 0);
-  if (size == 0) {
-    return std::nullopt;
+  std::wstring value;
+  for (DWORD size = 0;;) {
+    SetLastError(ERROR_SUCCESS);
+    DWORD got = GetEnvironmentVariableW(key.c_str(), value.data(), size);
+    if (got == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+      return std::nullopt;
+    }
+    if (got < size) {
+      value.resize(got);
+      break;
+    }
+    if (got == 0) {
+      return std::nullopt;
+    }
+    // The value grew since the last call.
+    size = got;
+    value.resize(size);
   }
-  std::wstring value(size, L'\0');
-  value.resize(GetEnvironmentVariableW(key.c_str(), value.data(), size));
   if (value.empty()) {
     return std::filesystem::path();
   }
@@ -235,11 +248,13 @@ std::optional<std::filesystem::path> env_path(const char* name) {
 // opens, else the shortest.
 std::optional<std::string> nvrtc_path(
     const std::filesystem::path& dir,
-    [[maybe_unused]] std::string& why) {
+    [[maybe_unused]] std::string& why,
+    [[maybe_unused]] std::map<std::wstring, std::optional<std::wstring>>&
+        walked) {
 #if defined(_WIN32)
   namespace fs = std::filesystem;
   const std::wstring ext = extended(dir);
-  std::optional<std::wstring> header = deepest_file(ext);
+  std::optional<std::wstring> header = deepest_file(ext, walked);
   if (header) {
     std::replace(header->begin(), header->end(), L'\\', L'/');
   }
@@ -352,11 +367,13 @@ const IncludePaths& include_paths() {
   static IncludePaths cached_paths = []() {
     IncludePaths paths;
     std::error_code ec;
+    std::map<std::wstring, std::optional<std::wstring>> walked;
     // A folder NVRTC cannot open throws, except a CCCL root, which falls
     // through to the next one.
-    auto add = [&paths](const std::filesystem::path& dir, bool required) {
+    auto add = [&paths, &walked](
+                   const std::filesystem::path& dir, bool required) {
       std::string why;
-      auto path = nvrtc_path(dir, why);
+      auto path = nvrtc_path(dir, why, walked);
       if (path) {
         paths.args.push_back(fmt::format("--include-path={}", *path));
       } else if (required) {
