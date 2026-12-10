@@ -11,6 +11,7 @@
 
 #include "mlx/array.h"
 #include "mlx/backend/common/custom_kernel.h"
+#include "mlx/backend/common/flat_ptr_table.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/backend/metal/resident.h"
 #include "mlx/device.h"
@@ -163,7 +164,7 @@ class MLX_API CommandEncoder {
   size_t buffer_sizes_{0};
   // Reduced first bindings in the current encoder. Any later binding, even
   // through an alias or the budget API, conservatively restores the discount.
-  std::unordered_map<const void*, size_t> input_budget_discounts_;
+  FlatPtrMap<const void*, size_t> input_budget_discounts_;
 
   // The residency set and how many of its sets this queue has attached.
   ResidencySets& residency_sets_;
@@ -199,25 +200,27 @@ class MLX_API CommandEncoder {
   // that recorded them: a resource counts iff its stamp equals
   // barrier_epoch_. A barrier only bumps the epoch; clearing a set per
   // dispatch zeroed its bucket array every time (7% of a MoE decode thread).
-  std::unordered_map<MTL::Resource*, uint64_t> prev_inputs_;
-  std::unordered_map<MTL::Resource*, uint64_t> prev_outputs_;
+  FlatPtrMap<MTL::Resource*, uint64_t> prev_inputs_;
+  FlatPtrMap<MTL::Resource*, uint64_t> prev_outputs_;
   uint64_t barrier_epoch_{1};
   // Resources of the kernel being encoded; maybeInsertBarrier() stamps them.
   std::vector<MTL::Resource*> next_inputs_;
   std::vector<MTL::Resource*> next_outputs_;
-  SmallUnorderedSet<MTL::Resource*> concurrent_outputs_;
-  SmallUnorderedSet<const void*> all_inputs_;
-  SmallUnorderedSet<const void*> all_outputs_;
+  std::vector<MTL::Resource*> concurrent_outputs_;
+  FlatPtrSet all_inputs_;
+  FlatPtrSet all_outputs_;
 #ifndef NDEBUG
   std::vector<void*> registered_data_ptrs_;
 #endif
 
-  // Array storage retained until the next commit() — moved into a single
-  // completed-handler at commit time (see retain_inputs()).
-  std::unordered_set<std::shared_ptr<array::Data>> pending_retained_;
+  // Array storage retained until the next commit() — held in a shared vector
+  // so ObjC Block_copy on addCompletedHandler copies one shared_ptr instead
+  // of deep-copying a node-based unordered_set.
+  FlatPtrSet pending_retained_seen_;
+  std::shared_ptr<std::vector<std::shared_ptr<array::Data>>> pending_retained_;
 
   // A map of prior command encoder outputs to their corresponding fence.
-  std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
+  FlatPtrMap<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
   std::mutex outputs_mtx_;
 };
 

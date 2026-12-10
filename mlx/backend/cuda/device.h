@@ -243,4 +243,10 @@ MLX_API bool set_use_cuda_graphs(bool enable);
 std::unordered_map<int, CommandEncoder>& get_command_encoders();
 std::unordered_map<int, CommandEncoder>& get_global_command_encoders();
 
+// Explicitly set the current CUDA device on this thread and keep
+// Device::make_current()'s thread-local cache synchronized with CUDA.
+void set_current_device(int device);
+cudaError_t try_set_current_device(int device) noexcept;
+void sync_current_device_cache(int runtime_device) noexcept;
+
 } // namespace mlx::core::cu

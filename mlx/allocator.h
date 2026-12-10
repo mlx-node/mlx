@@ -88,6 +88,11 @@ MLX_API Allocator& allocator();
 // Whether the active memory is above the memory limit.
 MLX_API bool over_memory_limit();
 
+// Maximum backing buffer size still considered appropriately sized for a
+// tensor of `size` bytes (accounting for allocator rounding and cache reuse
+// slack). Used by donation and Contiguous checks.
+MLX_API size_t max_reusable_size(size_t size);
+
 using Deleter = std::function<void(Buffer)>;
 
 // The allocator owns data from malloc

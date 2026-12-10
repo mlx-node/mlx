@@ -391,3 +391,36 @@ TEST_CASE("test cross stream fence ordering") {
     }
   }
 }
+
+TEST_CASE("test cross stream fan-in with fast synch") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  config::ScopedUpdate cfg({{"MLX_METAL_FAST_SYNCH", 1}});
+  constexpr int kNumStreams = 4;
+  constexpr int kFanIn = 32; // > kLinearDedupLimit (8) in end_encoding
+
+  std::vector<Stream> producers;
+  producers.reserve(kNumStreams);
+  for (int i = 0; i < kNumStreams; ++i) {
+    producers.push_back(new_stream(Device::gpu));
+  }
+  auto consumer = new_stream(Device::gpu);
+
+  std::vector<array> parts;
+  parts.reserve(kFanIn);
+  float expected = 0.0f;
+  for (int i = 0; i < kFanIn; ++i) {
+    auto ps = producers[i % kNumStreams];
+    float val = static_cast<float>(i + 1);
+    array a = add(
+        full({16}, val, float32, ps),
+        full({16}, 1.0f, float32, ps),
+        ps);
+    parts.push_back(std::move(a));
+    expected += (val + 1.0f) * 16.0f;
+  }
+
+  array out = sum(concatenate(parts, 0, consumer), consumer);
+  CHECK_EQ(out.item<float>(), doctest::Approx(expected));
+}

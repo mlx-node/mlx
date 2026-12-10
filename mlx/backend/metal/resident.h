@@ -13,6 +13,8 @@
 
 #include <Metal/Metal.hpp>
 
+#include "mlx/api.h"
+
 namespace mlx::core::metal {
 
 // Keeps allocations GPU-resident, up to the wired limit set by
@@ -35,26 +37,51 @@ class ResidencySets {
   ResidencySets(const ResidencySets&) = delete;
   ResidencySets& operator=(const ResidencySets&) = delete;
 
+  // Defers MTL::ResidencySet::commit() on insert() calls made on the current
+  // thread until prepare_for_commit() / flush_commits() / resize(). Used around
+  // gpu::eval() so allocations during command encoding batch into one commit
+  // per command buffer while CPU-side allocations commit immediately.
+  class MLX_API ScopedDeferredCommit {
+   public:
+    ScopedDeferredCommit();
+    ~ScopedDeferredCommit();
+    ScopedDeferredCommit(const ScopedDeferredCommit&) = delete;
+    ScopedDeferredCommit& operator=(const ScopedDeferredCommit&) = delete;
+
+   private:
+    bool prev_;
+  };
+
   // Called with the allocator's mutex held.
   void insert(MTL::Allocation* buf);
   void erase(MTL::Allocation* buf);
+  void erase_batch(const std::vector<MTL::Allocation*>& bufs);
+  // Allocation-free pointer+count overload for MetalAllocator fixed stack
+  // batches; skips heap-backed buffers directly.
+  void erase_batch(MTL::Buffer* const* bufs, size_t count);
 
   void resize(size_t size);
+  void flush_commits();
 
   bool enabled() const {
     return enabled_;
   }
 
   // Attaches the sets this queue has not seen yet. Called from the encoder
-  // thread before every command-buffer commit, because Metal locks a command
-  // buffer's residency at commit time.
+  // constructor; commit() uses prepare_for_commit().
   void attach_new_sets(MTL::CommandQueue* q, uint64_t& attached);
+
+  // Attaches any new sets to `q` and flushes any pending set commits before
+  // command-buffer commit. Lock-free on the common no-change fast path.
+  void prepare_for_commit(MTL::CommandQueue* q, uint64_t& attached);
 
   // Total bytes currently wired across all sets.
   size_t wired_size() const {
     std::lock_guard<std::mutex> lk(mtx_);
     return total_wired_;
   }
+  // Total bytes currently committed across all underlying MTL::ResidencySets.
+  MLX_API size_t committed_size() const;
   size_t num_sets() const {
     return num_sets_.load(std::memory_order_acquire);
   }
@@ -81,6 +108,7 @@ class ResidencySets {
   // max_bytes_per_set_. The limit is from the Metal feature set tables:
   // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
   static constexpr uint32_t kMaxSets = 32;
+  static_assert(kMaxSets <= 32, "pending_commit_mask_ is a 32-bit bitmask");
 
   struct Set {
     NS::SharedPtr<MTL::ResidencySet> set;
@@ -103,6 +131,7 @@ class ResidencySets {
   uint32_t choose_set_locked(size_t bytes);
   uint32_t add_to_set_locked(const MTL::Allocation* buf, Placement& at);
   void remove_from_set_locked(const MTL::Allocation* buf, Placement& at);
+  void flush_commits_locked();
 
   MTL::Device* device_{nullptr};
   bool enabled_{false};
@@ -120,6 +149,11 @@ class ResidencySets {
   // sets_.size(), published so a queue can check for new sets without
   // taking the lock.
   std::atomic<uint64_t> num_sets_{0};
+  // Bitmask of sets with staged addAllocation() calls awaiting commit().
+  // Guarded by mtx_; has_pending_commits_ mirrors (pending_commit_mask_ != 0)
+  // for lock-free fast-path checks before command-buffer commit.
+  uint32_t pending_commit_mask_{0};
+  std::atomic<bool> has_pending_commits_{false};
   mutable std::mutex mtx_;
   std::condition_variable refresh_cv_;
   bool stop_refresh_{false};

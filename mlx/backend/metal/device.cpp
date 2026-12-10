@@ -1,5 +1,6 @@
 // Copyright © 2023-2024 Apple Inc.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -417,22 +418,38 @@ MTL::Library* load_library(
 }
 
 bool in_epoch(
-    const std::unordered_map<MTL::Resource*, uint64_t>& stamped,
+    const FlatPtrMap<MTL::Resource*, uint64_t>& stamped,
     MTL::Resource* resource,
     uint64_t epoch) {
-  auto it = stamped.find(resource);
-  return it != stamped.end() && it->second == epoch;
+  const uint64_t* stamp = stamped.find(resource);
+  return stamp != nullptr && *stamp == epoch;
 }
 
 // Stamps are never erased on the dispatch path. Once per command buffer an
 // outgrown map is dropped so an encoder does not keep every buffer it saw.
 constexpr size_t max_stamped_resources = 8192;
 
-void forget_stale(std::unordered_map<MTL::Resource*, uint64_t>& stamped) {
+void forget_stale(FlatPtrMap<MTL::Resource*, uint64_t>& stamped) {
   if (stamped.size() > max_stamped_resources) {
-    stamped = {};
+    stamped.reset();
   }
 }
+
+struct EndEncodingPayload {
+  NS::SharedPtr<MTL::Fence> fence;
+  std::vector<array> temporaries;
+  std::vector<const void*> all_outputs;
+  std::vector<NS::SharedPtr<MTL::Fence>> waiting_on;
+};
+
+struct CommitPayload {
+  std::shared_ptr<std::vector<std::shared_ptr<array::Data>>> retained;
+  std::vector<Event> wait_events;
+  std::vector<std::tuple<Event, uint64_t>> signal_events;
+  std::shared_ptr<CommandTraceRecord> command_trace;
+  std::function<void()> completion;
+  bool committed{false};
+};
 
 } // namespace
 
@@ -492,10 +509,9 @@ void CommandEncoder::set_buffer(
 
 void CommandEncoder::restore_input_budget(const void* buffer) {
   if (!input_budget_discounts_.empty()) {
-    auto it = input_budget_discounts_.find(buffer);
-    if (it != input_budget_discounts_.end()) {
-      buffer_sizes_ += it->second;
-      input_budget_discounts_.erase(it);
+    if (size_t* discount = input_budget_discounts_.find(buffer)) {
+      buffer_sizes_ += *discount;
+      input_budget_discounts_.erase(buffer);
     }
   }
 }
@@ -512,7 +528,7 @@ void CommandEncoder::set_input_array(
   // both bindings touch the same selected rows. This also covers a later
   // ordinary input/output binding after a budgeted sparse input.
   restore_input_budget(a.buffer().ptr());
-  if (all_inputs_.insert(a.buffer().ptr()).second) {
+  if (all_inputs_.insert(a.buffer().ptr())) {
     buffer_sizes_ += a.data_size();
   }
 #ifndef NDEBUG
@@ -534,9 +550,8 @@ void CommandEncoder::set_input_array_with_budget(
     int idx,
     size_t touched_units,
     int64_t offset) {
-  const bool already_bound =
-      all_inputs_.find(a.buffer().ptr()) != all_inputs_.end() ||
-      all_outputs_.find(a.buffer().ptr()) != all_outputs_.end();
+  const bool already_bound = all_inputs_.contains(a.buffer().ptr()) ||
+      all_outputs_.contains(a.buffer().ptr());
   // The normal API performs ALL actual binding, tracing and hazard work.
   set_input_array(a, idx, offset);
   if (!already_bound && touched_units < a.data_size()) {
@@ -566,7 +581,7 @@ void CommandEncoder::register_output_array(const array& a) {
 
   auto buf = static_cast<MTL::Resource*>(const_cast<void*>(a.buffer().ptr()));
   if (concurrent_) {
-    concurrent_outputs_.insert(buf);
+    concurrent_outputs_.push_back(buf);
   } else {
     next_outputs_.push_back(buf);
     needs_barrier_ =
@@ -580,17 +595,27 @@ void CommandEncoder::add_temporary(array arr) {
 
 void CommandEncoder::retain_inputs(const array& arr) {
   const void* out_data = arr.data_shared_ptr().get();
-  for (const auto& in : arr.inputs()) {
-    const auto& p = in.data_shared_ptr();
-    if (p.get() != out_data) {
-      pending_retained_.insert(p);
+  auto retain = [&](const std::shared_ptr<array::Data>& p) {
+    if (p && p.get() != out_data && pending_retained_seen_.insert(p.get())) {
+      try {
+        if (!pending_retained_) {
+          auto vec =
+              std::make_shared<std::vector<std::shared_ptr<array::Data>>>();
+          vec->reserve(64);
+          pending_retained_ = std::move(vec);
+        }
+        pending_retained_->push_back(p);
+      } catch (...) {
+        pending_retained_seen_.erase(p.get());
+        throw;
+      }
     }
+  };
+  for (const auto& in : arr.inputs()) {
+    retain(in.data_shared_ptr());
   }
   for (const auto& s : arr.siblings()) {
-    const auto& p = s.data_shared_ptr();
-    if (p.get() != out_data) {
-      pending_retained_.insert(p);
-    }
+    retain(s.data_shared_ptr());
   }
 }
 
@@ -672,56 +697,93 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     all_inputs_.erase(t.buffer().ptr());
   }
 
-  struct Done {
-    NS::SharedPtr<MTL::Fence> fence;
-    std::vector<array> temporaries;
-    SmallUnorderedSet<const void*> all_outputs;
-    // Fences waited on, kept until completion so they are not released early.
-    SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
-  };
-  // Allocate before encoding, so a retry can redo the work.
-  auto done = std::make_shared<Done>();
-  buffer_->addCompletedHandler([this, done](MTL::CommandBuffer*) {
+  // Phase 1 (fallible preparation): build the shared completion payload and
+  // register the completion handler BEFORE taking outputs_mtx_, so there is
+  // no unlock gap between reserve_for_inserts() and publishing
+  // prev_ce_outputs_. Because buffer_ is not yet committed, the handler cannot
+  // fire before commit(); if preparation throws before publication, the
+  // handler finds no matching fence in prev_ce_outputs_ and is a no-op.
+  auto payload = std::make_shared<EndEncodingPayload>();
+  payload->all_outputs.reserve(all_outputs_.size());
+  all_outputs_.for_each(
+      [&](const void* out) { payload->all_outputs.push_back(out); });
+  payload->fence = fence_;
+
+  buffer_->addCompletedHandler([this, payload](MTL::CommandBuffer*) {
     std::lock_guard lk(outputs_mtx_);
-    for (auto& o : done->all_outputs) {
-      if (auto it = prev_ce_outputs_.find(o); it != prev_ce_outputs_.end()) {
-        if (it->second == done->fence) {
-          prev_ce_outputs_.erase(it);
+    for (const void* o : payload->all_outputs) {
+      if (auto* f = prev_ce_outputs_.find(o)) {
+        if (*f == payload->fence) {
+          prev_ce_outputs_.erase(o);
         }
       }
+    }
+    if (prev_ce_outputs_.empty()) {
+      prev_ce_outputs_.clear();
     }
   });
+
+  // Deduplicate wait fences in O(1): scan inline for small counts (zero heap
+  // allocation on the common path) and spill to a hash set on wide fan-in.
+  constexpr size_t kLinearDedupLimit = 8;
+  FlatPtrSet waiting_on_seen;
+  auto add_wait = [&](const NS::SharedPtr<MTL::Fence>& f) {
+    const void* ptr = f.get();
+    if (!waiting_on_seen.empty()) {
+      if (waiting_on_seen.insert(ptr)) {
+        payload->waiting_on.push_back(f);
+      }
+      return;
+    }
+    for (const auto& existing : payload->waiting_on) {
+      if (existing.get() == ptr) {
+        return;
+      }
+    }
+    payload->waiting_on.push_back(f);
+    if (payload->waiting_on.size() > kLinearDedupLimit) {
+      for (const auto& existing : payload->waiting_on) {
+        waiting_on_seen.insert(existing.get());
+      }
+    }
+  };
+
   {
     std::lock_guard lk(outputs_mtx_);
-    // A failed earlier attempt may have mapped outputs to fence_ already.
-    for (auto& in : all_inputs_) {
-      if (auto it = prev_ce_outputs_.find(in);
-          it != prev_ce_outputs_.end() && it->second != fence_) {
-        done->waiting_on.insert(it->second);
-      }
-    }
-    // A spin wait must start after all earlier encoders, as it might block
-    // earlier operations to be finished.
-    // See https://github.com/ml-explore/mlx/pull/4689
-    if (wait_in_flight) {
-      for (auto& [_, fence] : prev_ce_outputs_) {
-        if (fence != fence_) {
-          done->waiting_on.insert(fence);
+    if (!prev_ce_outputs_.empty()) {
+      // A failed earlier attempt may have mapped outputs to fence_ already.
+      all_inputs_.for_each([&](const void* in) {
+        if (auto* f = prev_ce_outputs_.find(in); f && *f != fence_) {
+          add_wait(*f);
         }
+      });
+      // A spin wait must start after all earlier encoders, as it might block
+      // earlier operations to be finished.
+      // See https://github.com/ml-explore/mlx/pull/4689
+      if (wait_in_flight) {
+        prev_ce_outputs_.for_each(
+            [&](const void*, const NS::SharedPtr<MTL::Fence>& fence) {
+              if (fence != fence_) {
+                add_wait(fence);
+              }
+            });
       }
     }
-    for (auto& out : all_outputs_) {
+    prev_ce_outputs_.reserve_for_inserts(payload->all_outputs.size());
+
+    // Phase 2 (noexcept commit under the same outputs_mtx_ hold): all fallible
+    // allocations and handler registration have succeeded.
+    for (const void* out : payload->all_outputs) {
       prev_ce_outputs_[out] = fence_;
     }
   }
 
-  for (auto& fence : done->waiting_on) {
-    encoder_->waitForFence(fence.get());
+  for (const auto& f : payload->waiting_on) {
+    encoder_->waitForFence(f.get());
   }
   encoder_->updateFence(fence_.get());
-  done->fence = std::move(fence_);
-  done->temporaries = std::move(temporaries_);
-  done->all_outputs = std::move(all_outputs_);
+  payload->temporaries = std::move(temporaries_);
+  fence_.reset();
 
   encoder_->endEncoding();
   encoder_.reset();
@@ -734,6 +796,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   next_outputs_.clear();
   concurrent_outputs_.clear();
   all_inputs_.clear();
+  all_outputs_.clear();
   input_budget_discounts_.clear();
 #ifndef NDEBUG
   registered_data_ptrs_.clear();
@@ -756,7 +819,8 @@ bool CommandEncoder::needs_commit() const {
   auto [max_ops, max_mb] = device_.get_default_max_ops_mb_per_buffer();
   max_ops = env::max_ops_per_buffer(max_ops);
   max_mb = env::max_mb_per_buffer(max_mb);
-  return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
+  return (buffer_ops_ > max_ops) ||
+      ((buffer_sizes_ >> 20) > static_cast<size_t>(max_mb));
 }
 
 const char* CommandEncoder::commit_reason() const {
@@ -764,7 +828,7 @@ const char* CommandEncoder::commit_reason() const {
   max_ops = env::max_ops_per_buffer(max_ops);
   max_mb = env::max_mb_per_buffer(max_mb);
   const bool ops = buffer_ops_ > max_ops;
-  const bool size = (buffer_sizes_ >> 20) > max_mb;
+  const bool size = (buffer_sizes_ >> 20) > static_cast<size_t>(max_mb);
   return ops ? (size ? "ops+size" : "ops") : (size ? "size" : "none");
 }
 
@@ -772,14 +836,20 @@ void CommandEncoder::commit(
     std::function<void()> completion,
     const char* reason) {
   // Metal locks a command buffer's residency at commit time, so attach any
-  // sets created since the last commit first.
-  residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
+  // sets created since the last commit and flush pending residency commits.
+  residency_sets_.prepare_for_commit(queue_.get(), sets_attached_);
   // Make the next buffer first, so buffer_ never points at a committed one.
   auto next = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
   if (!next) {
     throw std::runtime_error(
         "[metal::CommandEncoder] Unable to make a command buffer.");
   }
+  // Phase 1 (fallible preparation): allocate the shared completion payload and
+  // register the completion handler BEFORE moving any encoder-owned state
+  // (pending_retained_, wait_events_, signal_events_, trace counters). If any
+  // allocation throws here, the encoder retains full ownership of all pending
+  // buffers and events for retry (or destructor drain).
+  auto payload = std::make_shared<CommitPayload>();
   std::shared_ptr<CommandTraceRecord> command_trace;
   if (trace_level_) {
     static std::atomic<uint64_t> sequence{0};
@@ -799,30 +869,23 @@ void CommandEncoder::commit(
         command_trace_seconds(),
         reason};
     command_trace = std::make_shared<CommandTraceRecord>(record);
-    trace_primitives_ = 0;
-    trace_resources_.clear();
-    trace_resource_bytes_ = 0;
-    trace_barriers_ = 0;
-    trace_encoders_ = 0;
-    trace_encode_start_ = 0;
   }
-  // Flush accumulated buffer retention in one completed-handler instead of
-  // the per-eval handlers gpu::eval used to attach.
-  auto retained = std::move(pending_retained_);
-  pending_retained_.clear();
+  // Flush accumulated buffer retention via a shared CommitPayload so ObjC
+  // Block_copy copies a single pointer rather than deep-copying containers,
+  // and encoder state is only moved once handler registration has succeeded.
   buffer_->addCompletedHandler(
-      [&error_ = error_,
-       retained = std::move(retained),
-       wait_events = std::move(wait_events_),
-       signal_events = std::move(signal_events_),
-       command_trace = std::move(command_trace),
-       completion = std::move(completion)](MTL::CommandBuffer* cbuf) mutable {
-        retained.clear();
-        if (completion) {
-          completion();
+      [&error_ = error_, payload](MTL::CommandBuffer* cbuf) {
+        if (!payload->committed) {
+          return;
+        }
+        // Release retained input/sibling buffers before notifying the
+        // scheduler so reclaimed memory is immediately visible.
+        payload->retained.reset();
+        if (payload->completion) {
+          payload->completion();
         }
         // If any of the waited event has error in it, poison the encoder.
-        for (auto& event : wait_events) {
+        for (auto& event : payload->wait_events) {
           if (error_.store_if_valid(event.load_error())) {
             break;
           }
@@ -839,23 +902,41 @@ void CommandEncoder::commit(
         }
         // Poison all the signaled events when error happened.
         if (has_error) {
-          for (auto& [event, value] : signal_events) {
+          for (auto& [event, value] : payload->signal_events) {
             event.set_error(error_);
           }
         }
         // Metal won't signal the events for us on error, manually signal them
         // to avoid infinite waiting.
         if (cbuf->status() == MTL::CommandBufferStatusError) {
-          for (auto& [event, value] : signal_events) {
+          for (auto& [event, value] : payload->signal_events) {
             event.cast<EventImpl>().signal(value);
           }
         }
         // Notify the scheduler and propagate errors before diagnostic I/O.
         // Logging still perturbs a traced run; throughput uses tracing off.
-        if (command_trace) {
-          write_command_trace(*command_trace, cbuf);
+        if (payload->command_trace) {
+          write_command_trace(*payload->command_trace, cbuf);
         }
       });
+
+  // Phase 2 (noexcept commit): addCompletedHandler succeeded and the handler
+  // cannot fire until buffer_->commit() below. Transfer ownership now.
+  payload->retained = std::move(pending_retained_);
+  pending_retained_seen_.clear();
+  payload->wait_events.swap(wait_events_);
+  payload->signal_events.swap(signal_events_);
+  payload->command_trace = std::move(command_trace);
+  payload->completion.swap(completion);
+  payload->committed = true;
+  if (trace_level_) {
+    trace_primitives_ = 0;
+    trace_resources_.clear();
+    trace_resource_bytes_ = 0;
+    trace_barriers_ = 0;
+    trace_encoders_ = 0;
+    trace_encode_start_ = 0;
+  }
   buffer_->commit();
   buffer_ = std::move(next);
   buffer_ops_ = 0;
@@ -958,11 +1039,11 @@ Device::Device() : device_(load_device()), residency_sets_(device_.get()) {
       max_mb_per_buffer_ = 40;
       break;
     case 's': // max
-      max_ops_per_buffer_ = 50;
+      max_ops_per_buffer_ = 150;
       max_mb_per_buffer_ = 50;
       break;
     case 'd': // ultra
-      max_ops_per_buffer_ = 50;
+      max_ops_per_buffer_ = 150;
       max_mb_per_buffer_ = 50;
       break;
     default: // default to medium

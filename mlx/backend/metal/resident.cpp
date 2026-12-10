@@ -1,6 +1,7 @@
 // Copyright © 2024-2026 Apple Inc.
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -13,6 +14,31 @@
 #include "mlx/config.h"
 
 namespace mlx::core::metal {
+
+namespace {
+thread_local bool defer_insert_commit = false;
+} // namespace
+
+ResidencySets::ScopedDeferredCommit::ScopedDeferredCommit()
+    : prev_(defer_insert_commit) {
+  defer_insert_commit = true;
+}
+
+ResidencySets::ScopedDeferredCommit::~ScopedDeferredCommit() {
+  defer_insert_commit = prev_;
+}
+
+size_t ResidencySets::committed_size() const {
+  if (!enabled_) {
+    return 0;
+  }
+  std::lock_guard<std::mutex> lk(mtx_);
+  size_t total = 0;
+  for (const auto& s : sets_) {
+    total += static_cast<size_t>(s.set->allocatedSize());
+  }
+  return total;
+}
 
 ResidencySets::ResidencySets(MTL::Device* d) {
   if (!d->supportsFamily(MTL::GPUFamilyMetal3)) {
@@ -57,6 +83,7 @@ ResidencySets::ResidencySets(MTL::Device* d) {
             lock, std::chrono::milliseconds(interval), [this] {
               return stop_refresh_;
             })) {
+          flush_commits_locked();
           auto pool = new_scoped_memory_pool();
           // macOS can drop residency after GPU idle despite a standing request.
           for (auto& s : sets_) {
@@ -168,6 +195,29 @@ void ResidencySets::remove_from_set_locked(
   at.set_id = kNoSet;
 }
 
+void ResidencySets::flush_commits_locked() {
+  if (pending_commit_mask_ == 0) {
+    return;
+  }
+  auto pool = new_scoped_memory_pool();
+  uint32_t mask = pending_commit_mask_;
+  while (mask != 0) {
+    uint32_t idx = static_cast<uint32_t>(std::countr_zero(mask));
+    sets_[idx].set->commit();
+    mask &= mask - 1;
+  }
+  pending_commit_mask_ = 0;
+  has_pending_commits_.store(false, std::memory_order_release);
+}
+
+void ResidencySets::flush_commits() {
+  if (!enabled_ || !has_pending_commits_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(mtx_);
+  flush_commits_locked();
+}
+
 void ResidencySets::insert(MTL::Allocation* buf) {
   if (!enabled_) {
     return;
@@ -186,7 +236,18 @@ void ResidencySets::insert(MTL::Allocation* buf) {
     return;
   }
   uint32_t idx = add_to_set_locked(buf, it->second);
-  sets_[idx].set->commit();
+  assert(idx < kMaxSets);
+  if (defer_insert_commit) {
+    pending_commit_mask_ |= (uint32_t{1} << idx);
+    has_pending_commits_.store(true, std::memory_order_release);
+  } else {
+    auto pool = new_scoped_memory_pool();
+    sets_[idx].set->commit();
+    pending_commit_mask_ &= ~(uint32_t{1} << idx);
+    if (pending_commit_mask_ == 0) {
+      has_pending_commits_.store(false, std::memory_order_release);
+    }
+  }
 }
 
 void ResidencySets::erase(MTL::Allocation* buf) {
@@ -202,9 +263,86 @@ void ResidencySets::erase(MTL::Allocation* buf) {
   if (it->second.set_id != kNoSet) {
     const uint32_t idx = it->second.set_id;
     remove_from_set_locked(buf, it->second);
+    auto pool = new_scoped_memory_pool();
     sets_[idx].set->commit();
+    pending_commit_mask_ &= ~(uint32_t{1} << idx);
+    if (pending_commit_mask_ == 0) {
+      has_pending_commits_.store(false, std::memory_order_release);
+    }
   }
   buf_to_set_.erase(it);
+}
+
+void ResidencySets::erase_batch(const std::vector<MTL::Allocation*>& bufs) {
+  if (!enabled_ || bufs.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(mtx_);
+  uint32_t touched_mask = 0;
+  for (MTL::Allocation* buf : bufs) {
+    auto it = buf_to_set_.find(buf);
+    if (it == buf_to_set_.end()) {
+      assert(false && "erasing an allocation that was never inserted");
+      continue;
+    }
+    if (it->second.set_id != kNoSet) {
+      const uint32_t idx = it->second.set_id;
+      remove_from_set_locked(buf, it->second);
+      touched_mask |= (uint32_t{1} << idx);
+    }
+    buf_to_set_.erase(it);
+  }
+  if (touched_mask != 0) {
+    auto pool = new_scoped_memory_pool();
+    uint32_t mask = touched_mask;
+    while (mask != 0) {
+      uint32_t idx = static_cast<uint32_t>(std::countr_zero(mask));
+      sets_[idx].set->commit();
+      mask &= mask - 1;
+    }
+    pending_commit_mask_ &= ~touched_mask;
+    if (pending_commit_mask_ == 0) {
+      has_pending_commits_.store(false, std::memory_order_release);
+    }
+  }
+}
+
+void ResidencySets::erase_batch(MTL::Buffer* const* bufs, size_t count) {
+  if (!enabled_ || count == 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(mtx_);
+  uint32_t touched_mask = 0;
+  for (size_t i = 0; i < count; ++i) {
+    MTL::Buffer* buf = bufs[i];
+    if (buf->heap()) {
+      continue;
+    }
+    auto it = buf_to_set_.find(buf);
+    if (it == buf_to_set_.end()) {
+      assert(false && "erasing an allocation that was never inserted");
+      continue;
+    }
+    if (it->second.set_id != kNoSet) {
+      const uint32_t idx = it->second.set_id;
+      remove_from_set_locked(buf, it->second);
+      touched_mask |= (uint32_t{1} << idx);
+    }
+    buf_to_set_.erase(it);
+  }
+  if (touched_mask != 0) {
+    auto pool = new_scoped_memory_pool();
+    uint32_t mask = touched_mask;
+    while (mask != 0) {
+      uint32_t idx = static_cast<uint32_t>(std::countr_zero(mask));
+      sets_[idx].set->commit();
+      mask &= mask - 1;
+    }
+    pending_commit_mask_ &= ~touched_mask;
+    if (pending_commit_mask_ == 0) {
+      has_pending_commits_.store(false, std::memory_order_release);
+    }
+  }
 }
 
 void ResidencySets::resize(size_t size) {
@@ -213,12 +351,12 @@ void ResidencySets::resize(size_t size) {
   }
   std::lock_guard<std::mutex> lk(mtx_);
   if (capacity_ == size) {
+    flush_commits_locked();
     return;
   }
   capacity_ = size;
 
-  auto pool = new_scoped_memory_pool();
-  std::vector<bool> touched(sets_.size(), false);
+  uint32_t touched_mask = pending_commit_mask_;
   // The loops below only mutate map values, never insert or erase, so the
   // iterators stay valid across the whole walk.
   if (total_wired_ < capacity_) {
@@ -228,10 +366,7 @@ void ResidencySets::resize(size_t size) {
         continue;
       }
       uint32_t idx = add_to_set_locked(buf, at);
-      if (idx >= touched.size()) {
-        touched.resize(sets_.size(), false); // a new set was made
-      }
-      touched[idx] = true;
+      touched_mask |= (uint32_t{1} << idx);
     }
   } else {
     // The budget shrank: remove allocations until we are back under it.
@@ -242,14 +377,20 @@ void ResidencySets::resize(size_t size) {
       if (at.set_id == kNoSet) {
         continue;
       }
-      touched[at.set_id] = true;
+      touched_mask |= (uint32_t{1} << at.set_id);
       remove_from_set_locked(buf, at);
     }
   }
-  for (size_t i = 0; i < touched.size(); ++i) {
-    if (touched[i]) {
-      sets_[i].set->commit();
+  if (touched_mask != 0) {
+    auto pool = new_scoped_memory_pool();
+    uint32_t mask = touched_mask;
+    while (mask != 0) {
+      uint32_t idx = static_cast<uint32_t>(std::countr_zero(mask));
+      sets_[idx].set->commit();
+      mask &= mask - 1;
     }
+    pending_commit_mask_ = 0;
+    has_pending_commits_.store(false, std::memory_order_release);
   }
 }
 
@@ -262,13 +403,35 @@ void ResidencySets::attach_new_sets(MTL::CommandQueue* q, uint64_t& attached) {
   // Attach the new sets and record how far we got under a single lock hold,
   // so a set created in between cannot be missed.
   std::lock_guard<std::mutex> lk(mtx_);
-  std::vector<const MTL::ResidencySet*> sets;
-  sets.reserve(sets_.size() - attached);
-  for (uint64_t id = attached; id < sets_.size(); ++id) {
-    sets.push_back(sets_[id].set.get());
+  if (attached < sets_.size()) {
+    std::vector<const MTL::ResidencySet*> sets;
+    sets.reserve(sets_.size() - attached);
+    for (uint64_t id = attached; id < sets_.size(); ++id) {
+      sets.push_back(sets_[id].set.get());
+    }
+    q->addResidencySets(sets.data(), sets.size());
+    attached = sets_.size();
   }
-  q->addResidencySets(sets.data(), sets.size());
-  attached = sets_.size();
+}
+
+void ResidencySets::prepare_for_commit(
+    MTL::CommandQueue* q,
+    uint64_t& attached) {
+  if (num_sets_.load(std::memory_order_acquire) == attached &&
+      !has_pending_commits_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (attached < sets_.size()) {
+    std::vector<const MTL::ResidencySet*> sets;
+    sets.reserve(sets_.size() - attached);
+    for (uint64_t id = attached; id < sets_.size(); ++id) {
+      sets.push_back(sets_[id].set.get());
+    }
+    q->addResidencySets(sets.data(), sets.size());
+    attached = sets_.size();
+  }
+  flush_commits_locked();
 }
 
 } // namespace mlx::core::metal
