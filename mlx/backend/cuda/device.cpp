@@ -23,6 +23,8 @@ void* get_noop_kernel_ptr();
 
 namespace {
 
+thread_local int current_cuda_device = -1;
+
 std::atomic<bool>& use_cuda_graphs_flag() {
   static std::atomic<bool> use_graphs{
       config::get("MLX_USE_CUDA_GRAPHS", true) != 0};
@@ -79,10 +81,34 @@ void Device::make_current() {
   // actual calls of CUDA APIs. Use -1 as sentinel so the first call on each
   // new thread always calls cudaSetDevice (which establishes the CUDA primary
   // context). Without this, device 0 would never get set on a new thread.
-  static thread_local int current = -1;
-  if (current != device_) {
+  if (current_cuda_device != device_) {
     CHECK_CUDA_ERROR(cudaSetDevice(device_));
-    current = device_;
+    current_cuda_device = device_;
+  }
+}
+
+void set_current_device(int device) {
+  CHECK_CUDA_ERROR(cudaSetDevice(device));
+  current_cuda_device = device;
+}
+
+cudaError_t try_set_current_device(int device) noexcept {
+  cudaError_t err = cudaSetDevice(device);
+  if (err == cudaSuccess) {
+    current_cuda_device = device;
+  } else {
+    current_cuda_device = -1;
+  }
+  return err;
+}
+
+void sync_current_device_cache(int runtime_device) noexcept {
+  if (current_cuda_device != runtime_device) {
+    // Invalidate rather than caching runtime_device directly: on a new thread
+    // cudaGetDevice() returns 0 before cudaSetDevice(0) has established the
+    // CUDA primary context, so keeping -1 forces the next make_current() to
+    // call cudaSetDevice().
+    current_cuda_device = -1;
   }
 }
 

@@ -63,15 +63,30 @@ MLX_API size_t set_memory_limit(size_t limit);
 MLX_API size_t get_memory_limit();
 
 /* Set the cache limit.
- * If using more than the given limit, free memory will be reclaimed
- * from the cache on the next allocation. To disable the cache,
- * set the limit to 0.
+ * If currently caching more than the given limit, least-recently-used cached
+ * buffers are reclaimed down to the new limit. To disable the cache, set the
+ * limit to 0.
  *
  * The cache limit defaults to the memory limit.
  *
  * Returns the previous cache limit.
  * */
 MLX_API size_t set_cache_limit(size_t limit);
+
+/* Trim the memory cache down to at most `target_bytes` by evicting
+ * least-recently-used cached buffers.
+ *
+ * Under concurrent allocations/frees, eviction is bounded by the excess
+ * observed when trimming starts so continuous frees cannot cause livelock.
+ *
+ * On Metal (and CUDA `cudaMallocAsync` memory pools), trimming does not
+ * synchronize GPU streams. On CUDA managed-memory or non-pool allocations,
+ * releasing evicted buffers via `cudaFree` may implicitly synchronize per
+ * CUDA Runtime semantics.
+ *
+ * Returns the number of bytes freed from the cache.
+ * */
+MLX_API size_t trim_cache(size_t target_bytes);
 
 /* Clear the memory cache. */
 MLX_API void clear_cache();

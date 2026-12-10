@@ -61,7 +61,6 @@ void eval(array& arr, bool needs_fence) {
     }
   }
 
-  auto outputs = arr.outputs();
   {
     // If the array is a tracer hold a reference
     // to its inputs so they don't get donated
@@ -70,8 +69,46 @@ void eval(array& arr, bool needs_fence) {
       inputs = arr.inputs();
     }
 
-    debug_set_primitive_buffer_label(command_buffer, arr.primitive());
-    arr.primitive().eval_gpu(arr.inputs(), outputs);
+    auto& prim = arr.primitive();
+    debug_set_primitive_buffer_label(command_buffer, prim);
+    // Batch residency set commits for GPU allocations across the command
+    // buffer; CommandEncoder::commit() flushes via prepare_for_commit().
+    metal::ResidencySets::ScopedDeferredCommit defer_residency;
+    if (arr.siblings().empty()) {
+      struct SingleOutScratch {
+        std::vector<array> vec;
+        bool in_use{false};
+        SingleOutScratch() {
+          vec.reserve(1);
+        }
+      };
+      static thread_local SingleOutScratch tls;
+      std::vector<array> fallback;
+      std::vector<array>* out_vec;
+      bool* flag = nullptr;
+      if (!tls.in_use) {
+        tls.in_use = true;
+        out_vec = &tls.vec;
+        flag = &tls.in_use;
+      } else {
+        out_vec = &fallback;
+      }
+      struct Reset {
+        std::vector<array>* v;
+        bool* in_use;
+        ~Reset() {
+          v->clear();
+          if (in_use) {
+            *in_use = false;
+          }
+        }
+      } guard{out_vec, flag};
+      out_vec->push_back(arr);
+      prim.eval_gpu(arr.inputs(), *out_vec);
+    } else {
+      auto outputs = arr.outputs();
+      prim.eval_gpu(arr.inputs(), outputs);
+    }
   }
   // The kernel is queued, so a later failure must not run it again.
   arr.set_status(array::Status::evaluated);
@@ -85,7 +122,12 @@ void eval(array& arr, bool needs_fence) {
   encoder.retain_inputs(arr);
 
 #ifndef NDEBUG
-  encoder.verify_graph(arr.primitive().name(), arr.inputs(), outputs);
+  if (arr.siblings().empty()) {
+    std::vector<array> dbg_outputs{arr};
+    encoder.verify_graph(arr.primitive().name(), arr.inputs(), dbg_outputs);
+  } else {
+    encoder.verify_graph(arr.primitive().name(), arr.inputs(), arr.outputs());
+  }
 #endif
 
   // Retain the raw buffer of output when it is passed to another stream, see

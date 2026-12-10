@@ -1,7 +1,9 @@
 // Copyright © 2023-2026 Apple Inc.
 
 #include <algorithm>
+#include <limits>
 #include <mutex>
+#include <vector>
 
 #include "mlx/allocator.h"
 #include "mlx/backend/common/buffer_cache.h"
@@ -69,6 +71,7 @@ class CommonAllocator : public Allocator {
 
   size_t get_cache_memory() const;
   size_t set_cache_limit(size_t limit);
+  size_t trim_cache(size_t target_bytes);
   void clear_cache();
 
  private:
@@ -149,6 +152,24 @@ size_t CommonAllocator::set_cache_limit(size_t limit) {
   return limit;
 }
 
+size_t CommonAllocator::trim_cache(size_t target_bytes) {
+  std::vector<void*> victims;
+  size_t freed = 0;
+  {
+    std::unique_lock lk(mutex_);
+    size_t current = buffer_cache_.cache_size();
+    if (current <= target_bytes) {
+      return 0;
+    }
+    freed =
+        buffer_cache_.extract_lru_buffers(current - target_bytes, victims, false);
+  }
+  for (void* ptr : victims) {
+    std::free(ptr);
+  }
+  return freed;
+}
+
 void CommonAllocator::clear_cache() {
   {
     std::unique_lock lk(mutex_);
@@ -180,6 +201,13 @@ Allocator& allocator() {
 
 bool over_memory_limit() {
   return common_allocator().over_memory_limit();
+}
+
+size_t max_reusable_size(size_t size) {
+  constexpr size_t extra_bytes = 16384;
+  return size <= std::numeric_limits<size_t>::max() - extra_bytes
+      ? size + extra_bytes
+      : std::numeric_limits<size_t>::max();
 }
 
 void* Buffer::raw_ptr() {
@@ -218,6 +246,9 @@ size_t get_cache_memory() {
 }
 size_t set_cache_limit(size_t limit) {
   return allocator::common_allocator().set_cache_limit(limit);
+}
+size_t trim_cache(size_t target_bytes) {
+  return allocator::common_allocator().trim_cache(target_bytes);
 }
 size_t set_wired_limit(size_t) {
   return 0;

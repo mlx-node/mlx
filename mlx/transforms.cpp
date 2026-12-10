@@ -13,8 +13,10 @@
 #include <stack>
 #include <unordered_map>
 
+#include "mlx/backend/common/flat_ptr_table.h"
 #include "mlx/backend/cpu/eval.h"
 #include "mlx/backend/gpu/eval.h"
+#include "mlx/config.h"
 #include "mlx/fence.h"
 #include "mlx/memory.h"
 #include "mlx/ops.h"
@@ -146,6 +148,69 @@ int& detail::InBackward::counter() {
   return counter_;
 }
 
+struct EvalScratch {
+  struct FenceInfo {
+    int stream_index;
+    bool cross_device;
+    uint32_t value{0};
+  };
+
+  static constexpr size_t kMaxRetainedVecCapacity = 16384;
+
+  std::vector<array> tape;
+  FlatPtrMap<std::uintptr_t, int> cache;
+  FlatPtrMap<std::uintptr_t, FenceInfo> needs_fence;
+  std::vector<std::pair<array*, size_t>> dfs;
+  std::vector<std::pair<size_t, size_t>> bfs_stack;
+  bool in_use{false};
+
+  void clear() {
+    tape.clear();
+    if (tape.capacity() > kMaxRetainedVecCapacity) {
+      tape.shrink_to_fit();
+    }
+    cache.clear();
+    needs_fence.clear();
+    dfs.clear();
+    if (dfs.capacity() > kMaxRetainedVecCapacity) {
+      dfs.shrink_to_fit();
+    }
+    bfs_stack.clear();
+    if (bfs_stack.capacity() > kMaxRetainedVecCapacity) {
+      bfs_stack.shrink_to_fit();
+    }
+  }
+};
+
+struct EvalScratchGuard {
+  EvalScratch* scratch;
+  bool owns_tls;
+  EvalScratch fallback;
+
+  EvalScratchGuard() {
+    static thread_local EvalScratch tls_scratch;
+    if (!tls_scratch.in_use) {
+      tls_scratch.in_use = true;
+      scratch = &tls_scratch;
+      owns_tls = true;
+    } else {
+      scratch = &fallback;
+      owns_tls = false;
+    }
+  }
+
+  ~EvalScratchGuard() {
+    scratch->clear();
+    if (owns_tls) {
+      scratch->in_use = false;
+    }
+  }
+
+  EvalScratch& get() {
+    return *scratch;
+  }
+};
+
 array eval_impl(std::vector<array> outputs, bool async) {
   static const bool trace = [] {
     const char* v = std::getenv("MLX_METAL_COMMAND_TRACE");
@@ -158,7 +223,11 @@ array eval_impl(std::vector<array> outputs, bool async) {
   size_t trace_task_waits = 0;
   size_t trace_memory_waits = 0;
   double trace_wait_ms = 0;
-  std::deque<array> tape;
+
+  EvalScratchGuard scratch_guard;
+  auto& scratch = scratch_guard.get();
+  auto& tape = scratch.tape;
+  auto& needs_fence = scratch.needs_fence;
 
   // Make an effort to choose a good output stream, and only create the default
   // stream when there is no other choice.
@@ -170,13 +239,6 @@ array eval_impl(std::vector<array> outputs, bool async) {
     }
     return default_stream(default_device());
   }();
-
-  struct FenceInfo {
-    int stream_index;
-    bool cross_device;
-    uint32_t value{0};
-  };
-  std::unordered_map<uintptr_t, FenceInfo> needs_fence;
 
   auto synchronizer = array(
       {}, bool_, std::make_shared<Synchronizer>(stream), std::move(outputs));
@@ -195,13 +257,12 @@ array eval_impl(std::vector<array> outputs, bool async) {
 
   {
     // Record the degree of each input
-    std::unordered_map<std::uintptr_t, int> cache;
-
-    std::stack<std::pair<std::reference_wrapper<array>, int>> dfs;
-    dfs.emplace(synchronizer, 0);
+    auto& cache = scratch.cache;
+    auto& dfs = scratch.dfs;
+    dfs.emplace_back(&synchronizer, 0);
     while (!dfs.empty()) {
-      auto& [a_ref, idx] = dfs.top();
-      auto& a = a_ref.get();
+      auto& a = *dfs.back().first;
+      auto& idx = dfs.back().second;
 
       if (idx < a.inputs().size()) {
         // Add an input, and continue
@@ -230,25 +291,26 @@ array eval_impl(std::vector<array> outputs, bool async) {
           if (a.primitive().stream() != in.primitive().stream()) {
             bool device_switch =
                 a.primitive().stream().device != in.primitive().stream().device;
-            auto [it, inserted] = needs_fence.emplace(
+            auto [info, inserted] = needs_fence.emplace(
                 in.id(),
-                FenceInfo{in.primitive().stream().index, device_switch});
+                EvalScratch::FenceInfo{
+                    in.primitive().stream().index, device_switch});
             if (!inserted) {
-              it->second.cross_device |= device_switch;
+              info->cross_device |= device_switch;
             }
           }
         }
 
         // All siblings have the same degree
-        auto cache_it = cache.find(in.id());
-        if (cache_it == cache.end()) {
-          dfs.emplace(in, 0);
-          cache.insert({in.id(), 1});
+        int* deg = cache.find(in.id());
+        if (deg == nullptr) {
+          dfs.emplace_back(&in, 0);
+          cache.emplace(in.id(), 1);
           for (auto& s : in.siblings()) {
-            cache.insert({s.id(), 1});
+            cache.emplace(s.id(), 1);
           }
         } else {
-          cache_it->second++;
+          (*deg)++;
           for (auto& s : in.siblings()) {
             cache[s.id()]++;
           }
@@ -260,48 +322,50 @@ array eval_impl(std::vector<array> outputs, bool async) {
         // If the array is evaluated and is no longer a tracer, detach it
         a.detach();
       }
-      dfs.pop();
+      dfs.pop_back();
     }
 
     // Build the tape in BFS order with a width limit
     int max_width = config::get("MLX_BFS_MAX_WIDTH", 20);
-    dfs = std::stack<std::pair<std::reference_wrapper<array>, int>>();
+    auto& bfs_stack = scratch.bfs_stack;
     tape.push_back(synchronizer);
-    for (int i = 0; !cache.empty() && (i < tape.size() || !dfs.empty());) {
-      auto& a = (i >= tape.size()) ? dfs.top().first.get() : tape[i];
-      int j = 0;
+    for (size_t i = 0; !cache.empty() && (i < tape.size() || !bfs_stack.empty());) {
+      size_t cur_idx;
+      size_t j = 0;
       if (i >= tape.size()) {
-        j = dfs.top().second;
-        dfs.pop();
+        cur_idx = bfs_stack.back().first;
+        j = bfs_stack.back().second;
+        bfs_stack.pop_back();
       } else {
-        i++;
+        cur_idx = i++;
       }
-      for (; j < a.inputs().size(); ++j) {
-        auto& in = a.inputs()[j];
+      const auto& inputs = tape[cur_idx].inputs();
+      for (; j < inputs.size(); ++j) {
+        const auto& in = inputs[j];
         if (in.status() != array::Status::unscheduled) {
           continue;
         }
 
         // If the width limit is exceeded, push the array on the stack
         // and go down a level
-        if ((tape.size() - i) >= max_width) {
-          dfs.emplace(a, j);
+        if ((tape.size() - i) >= static_cast<size_t>(max_width)) {
+          bfs_stack.emplace_back(cur_idx, j);
           break;
         }
 
-        auto it = cache.find(in.id());
-        it->second -= 1;
+        int* deg = cache.find(in.id());
+        *deg -= 1;
 
-        if (it->second != 0) {
-          for (auto& s : in.siblings()) {
+        if (*deg != 0) {
+          for (const auto& s : in.siblings()) {
             cache[s.id()] -= 1;
           }
           continue;
         }
 
         // Remove input and siblings from cache
-        cache.erase(it);
-        for (auto& s : in.siblings()) {
+        cache.erase(in.id());
+        for (const auto& s : in.siblings()) {
           cache.erase(s.id());
         }
 
@@ -336,12 +400,11 @@ array eval_impl(std::vector<array> outputs, bool async) {
       }
 
       for (auto& in : arr.inputs()) {
-        if (auto it = needs_fence.find(in.id()); it != needs_fence.end()) {
+        if (auto* info = needs_fence.find(in.id())) {
           // Use fence to wait within a single eval
           // Get the input array's stream fence and wait on the
           // output arrays stream
-          auto& info = it->second;
-          fences.at(info.stream_index).wait(stream, in, info.value);
+          fences.at(info->stream_index).wait(stream, in, info->value);
         } else if (in.event().valid()) {
           if (in.event().is_signaled()) {
             in.detach_event();
@@ -374,13 +437,12 @@ array eval_impl(std::vector<array> outputs, bool async) {
 
       auto maybe_update_fence =
           [&fences, &needs_fence, stream](const array& a) {
-            if (auto nf = needs_fence.find(a.id()); nf != needs_fence.end()) {
+            if (auto* nf = needs_fence.find(a.id())) {
               auto it = fences.find(stream.index);
               if (it == fences.end()) {
                 it = fences.emplace(stream.index, Fence{stream}).first;
               }
-              nf->second.value =
-                  it->second.update(stream, a, nf->second.cross_device);
+              nf->value = it->second.update(stream, a, nf->cross_device);
             }
           };
 

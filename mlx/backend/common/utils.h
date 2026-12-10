@@ -215,11 +215,13 @@ inline auto check_contiguity(const Shape& shape, const Strides& strides) {
       no_broadcast_data_size, is_row_contiguous, is_col_contiguous);
 }
 
-inline bool is_donatable(const array& in, const array& out) {
-  constexpr size_t donation_extra = 16384;
+inline size_t max_reusable_buffer_size(size_t nbytes) {
+  return allocator::max_reusable_size(nbytes);
+}
 
+inline bool is_donatable(const array& in, const array& out) {
   return in.is_donatable() && in.itemsize() == out.itemsize() &&
-      in.buffer_size() <= out.nbytes() + donation_extra;
+      in.buffer_size() <= max_reusable_buffer_size(out.nbytes());
 }
 
 std::pair<bool, Strides> prepare_reshape(const array& in, const array& out);

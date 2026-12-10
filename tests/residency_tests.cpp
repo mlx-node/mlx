@@ -2,13 +2,16 @@
 
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "doctest/doctest.h"
 
 #include "mlx/allocator.h"
+#include "mlx/backend/metal/allocator.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/memory.h"
 #include "mlx/mlx.h"
@@ -333,4 +336,214 @@ TEST_CASE("test a user buffer is not wired") {
   }
   // Releasing the buffer must not touch the residency accounting.
   CHECK_EQ(residency().wired_size(), baseline);
+}
+
+TEST_CASE("test residency deferred commit and batch trim") {
+  if (!residency().enabled()) {
+    return;
+  }
+  LimitGuard guard(128 * MB, 64 * MB);
+  // Prior tests may leave live sub-page non-heap buffers whose Metal driver
+  // slab size (reported by MTLResidencySet.allocatedSize) exceeds their
+  // individual MTLBuffer.allocatedSize, so track wired and committed baselines
+  // separately and verify exact deltas for page-aligned 4 MB allocations.
+  const size_t wired_baseline = residency().wired_size();
+  const size_t committed_baseline = residency().committed_size();
+  CHECK_GE(committed_baseline, wired_baseline);
+
+  // CPU-side allocations outside gpu::eval commit immediately without waiting
+  // for a later GPU submission.
+  std::vector<allocator::Buffer> bufs;
+  for (int i = 0; i < 4; ++i) {
+    bufs.push_back(allocator::allocator().malloc(4 * MB));
+  }
+  CHECK_EQ(residency().wired_size(), wired_baseline + 16 * MB);
+  CHECK_EQ(residency().committed_size(), committed_baseline + 16 * MB);
+
+  // Inside a deferred-commit scope (used by gpu::eval), allocations update
+  // wired_size() synchronously for budget enforcement while deferring Metal
+  // residency set commit() until prepare_for_commit().
+  {
+    metal::ResidencySets::ScopedDeferredCommit defer_scope;
+    for (int i = 0; i < 4; ++i) {
+      bufs.push_back(allocator::allocator().malloc(4 * MB));
+    }
+    CHECK_EQ(residency().wired_size(), wired_baseline + 32 * MB);
+    CHECK_EQ(residency().committed_size(), committed_baseline + 16 * MB);
+  }
+
+  // Drive GPU work so prepare_for_commit() flushes pending residency sets,
+  // then clear any small temporaries that check_gpu_work() left cached.
+  check_gpu_work();
+  clear_cache();
+  CHECK_EQ(get_cache_memory(), 0);
+  CHECK_EQ(residency().wired_size(), wired_baseline + 32 * MB);
+  CHECK_EQ(residency().committed_size(), committed_baseline + 32 * MB);
+
+  // Real GPU eval() allocates under ScopedDeferredCommit and flushes on
+  // gpu::finalize() -> CommandEncoder::commit().
+  {
+    auto gpu_arr = ones({static_cast<int>(4 * MB / sizeof(float))}, float32);
+    eval(gpu_arr);
+    synchronize();
+    const size_t wired_delta = residency().wired_size() - wired_baseline;
+    const size_t committed_delta =
+        residency().committed_size() - committed_baseline;
+    CHECK_GE(wired_delta, 36 * MB);
+    CHECK_EQ(committed_delta, wired_delta);
+  }
+  clear_cache();
+  CHECK_EQ(residency().wired_size(), wired_baseline + 32 * MB);
+  CHECK_EQ(residency().committed_size(), committed_baseline + 32 * MB);
+
+  for (auto buf : bufs) {
+    allocator::allocator().free(buf);
+  }
+  CHECK_EQ(get_cache_memory(), 32 * MB);
+  CHECK_EQ(residency().wired_size(), wired_baseline + 32 * MB);
+  CHECK_EQ(residency().committed_size(), committed_baseline + 32 * MB);
+
+  // Batch-trim half the cache and verify both wired_size and committed_size
+  // drop synchronously.
+  size_t freed = trim_cache(16 * MB);
+  CHECK_EQ(freed, 16 * MB);
+  CHECK_EQ(get_cache_memory(), 16 * MB);
+  CHECK_EQ(residency().wired_size(), wired_baseline + 16 * MB);
+  CHECK_EQ(residency().committed_size(), committed_baseline + 16 * MB);
+
+  clear_cache();
+  CHECK_EQ(get_cache_memory(), 0);
+  CHECK_EQ(residency().wired_size(), wired_baseline);
+  CHECK_EQ(residency().committed_size(), committed_baseline);
+}
+
+TEST_CASE("test metal resource limit evicts LRU batch without underflow") {
+  constexpr size_t kBufSize = 256 * 1024; // 256 KiB
+  auto old_cache = set_cache_limit(64 * MB);
+  clear_cache();
+  synchronize();
+
+  std::vector<allocator::Buffer> bufs;
+  for (int i = 0; i < 40; ++i) {
+    bufs.push_back(allocator::allocator().malloc(kBufSize));
+  }
+  for (auto b : bufs) {
+    allocator::allocator().free(b);
+  }
+  const size_t cached_before = get_cache_memory();
+  CHECK_EQ(cached_before, 40 * kBufSize);
+
+  // Hit num_resources_ >= resource_limit_ while mem_required < gc_limit_.
+  auto& alloc = static_cast<metal::MetalAllocator&>(allocator::allocator());
+  const size_t current_resources = alloc.get_num_resources();
+  const size_t old_res_limit = alloc.set_resource_limit(current_resources);
+  struct ResLimitGuard {
+    metal::MetalAllocator& a;
+    size_t old_val;
+    ~ResLimitGuard() {
+      a.set_resource_limit(old_val);
+    }
+  } res_guard{alloc, old_res_limit};
+
+  // Request a 4 MiB buffer that misses the 256 KiB cache entries.
+  auto miss = allocator::allocator().malloc(4 * MB);
+  // Must evict only a bounded 16-buffer LRU batch rather than wiping cache,
+  // and num_resources_ must reflect the completed releases + 1 new buffer.
+  CHECK_EQ(get_cache_memory(), (40 - 16) * kBufSize);
+  CHECK_EQ(alloc.get_num_resources(), current_resources - 16 + 1);
+
+  allocator::allocator().free(miss);
+  clear_cache();
+  CHECK_EQ(get_cache_memory(), 0);
+  CHECK_EQ(alloc.get_num_resources(), current_resources - 40);
+  set_cache_limit(old_cache);
+}
+
+TEST_CASE("test metal concurrent clear_cache and resource limit releases") {
+  constexpr size_t kBufSize = 64 * 1024; // 64 KiB
+  constexpr int kNumBufs = 128;
+  auto old_cache = set_cache_limit(64 * MB);
+  clear_cache();
+  synchronize();
+
+  auto& alloc = static_cast<metal::MetalAllocator&>(allocator::allocator());
+  const size_t base_resources = alloc.get_num_resources();
+
+  // Seed cache and verify concurrent clear_cache() waits for in-flight
+  // detached releases to finish before returning.
+  for (int round = 0; round < 5; ++round) {
+    std::vector<allocator::Buffer> bufs;
+    bufs.reserve(kNumBufs);
+    for (int i = 0; i < kNumBufs; ++i) {
+      bufs.push_back(allocator::allocator().malloc(kBufSize));
+    }
+    for (auto b : bufs) {
+      allocator::allocator().free(b);
+    }
+    CHECK_EQ(alloc.get_num_resources(), base_resources + kNumBufs);
+
+    std::atomic<bool> start{false};
+    std::thread trimmer([&] {
+      while (!start.load(std::memory_order_acquire)) {
+      }
+      trim_cache(0);
+    });
+    std::thread clearer([&] {
+      while (!start.load(std::memory_order_acquire)) {
+      }
+      clear_cache();
+      CHECK_EQ(get_cache_memory(), 0);
+      CHECK_EQ(alloc.get_num_resources(), base_resources);
+    });
+    start.store(true, std::memory_order_release);
+    trimmer.join();
+    clearer.join();
+    CHECK_EQ(get_cache_memory(), 0);
+    CHECK_EQ(alloc.get_num_resources(), base_resources);
+  }
+
+  // Concurrent malloc under a tight resource_limit_ must wait for in-flight
+  // releases rather than spuriously failing or exceeding the limit.
+  {
+    std::vector<allocator::Buffer> seed;
+    seed.reserve(32);
+    for (int i = 0; i < 32; ++i) {
+      seed.push_back(allocator::allocator().malloc(kBufSize));
+    }
+    for (auto b : seed) {
+      allocator::allocator().free(b);
+    }
+    const size_t tight_limit = base_resources + 32;
+    const size_t old_res_limit = alloc.set_resource_limit(tight_limit);
+    struct ResLimitGuard {
+      metal::MetalAllocator& a;
+      size_t old_val;
+      ~ResLimitGuard() {
+        a.set_resource_limit(old_val);
+      }
+    } res_guard{alloc, old_res_limit};
+
+    std::atomic<bool> start{false};
+    std::atomic<int> failures{0};
+    auto worker = [&] {
+      while (!start.load(std::memory_order_acquire)) {
+      }
+      try {
+        auto b = allocator::allocator().malloc(4 * MB);
+        allocator::allocator().free(b);
+      } catch (...) {
+        ++failures;
+      }
+    };
+    std::thread t1(worker);
+    std::thread t2(worker);
+    start.store(true, std::memory_order_release);
+    t1.join();
+    t2.join();
+    CHECK_EQ(failures.load(), 0);
+  }
+
+  clear_cache();
+  CHECK_EQ(alloc.get_num_resources(), base_resources);
+  set_cache_limit(old_cache);
 }

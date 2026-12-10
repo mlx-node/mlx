@@ -6,10 +6,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <memory>
 #include <new>
 #include <span>
 #include <thread>
@@ -17,8 +20,11 @@
 
 #include "doctest/doctest.h"
 
+#include "mlx/allocator.h"
 #include "mlx/backend/metal/device.h"
+#include "mlx/config.h"
 #include "mlx/mlx.h"
+#include "mlx/scheduler.h"
 
 using namespace mlx::core;
 
@@ -521,4 +527,269 @@ TEST_CASE("an allocation failure in eval does not leak an active task") {
   SUBCASE("cpu") {
     scan_eval_for_leaked_tasks(Device::cpu);
   }
+}
+
+namespace {
+
+constinit bool fail_completed_handler = false;
+constinit int fail_completed_handler_skip = 0;
+constinit int fail_completed_handler_repeats = 1;
+constinit bool completed_handler_failed = false;
+constinit IMP original_add_completed_handler = nullptr;
+
+void failing_add_completed_handler(id self, SEL sel, id block) {
+  if (fail_completed_handler) {
+    if (fail_completed_handler_skip > 0) {
+      --fail_completed_handler_skip;
+    } else {
+      if (--fail_completed_handler_repeats <= 0) {
+        fail_completed_handler = false;
+      }
+      completed_handler_failed = true;
+      throw std::bad_alloc();
+    }
+  }
+  reinterpret_cast<void (*)(id, SEL, id)>(original_add_completed_handler)(
+      self, sel, block);
+}
+
+struct FailingAddCompletedHandler {
+  Method method;
+  FailingAddCompletedHandler() {
+    auto queue = NS::TransferPtr(
+        metal::device(Device::gpu).mtl_device()->newCommandQueue());
+    auto* cbuf = queue->commandBufferWithUnretainedReferences();
+    method = class_getInstanceMethod(
+        object_getClass(reinterpret_cast<id>(cbuf)),
+        sel_registerName("addCompletedHandler:"));
+    REQUIRE(method);
+    original_add_completed_handler = method_setImplementation(
+        method, reinterpret_cast<IMP>(&failing_add_completed_handler));
+  }
+  ~FailingAddCompletedHandler() {
+    fail_completed_handler = false;
+    fail_completed_handler_skip = 0;
+    fail_completed_handler_repeats = 1;
+    method_setImplementation(method, original_add_completed_handler);
+  }
+};
+
+} // namespace
+
+TEST_CASE(
+    "failed commit handler registration keeps retained inputs alive for retry") {
+  auto old_cache_limit = set_cache_limit(0);
+  struct CacheLimitGuard {
+    size_t prev;
+    ~CacheLimitGuard() {
+      set_cache_limit(prev);
+    }
+  } cache_guard{old_cache_limit};
+  clear_cache();
+  synchronize();
+
+  auto w = ones({32, 64});
+  eval(w);
+  synchronize();
+  const float expected = 64.0f * 64.0f * 32.0f * 3.0f;
+
+  {
+    FailingAddCompletedHandler failing;
+    // skip=0 fails end_encoding()'s handler; skip=1 fails commit()'s handler.
+    // Repeat failures across eval_impl's cleanup retries so the command buffer
+    // stays uncommitted until the explicit retry after async_eval returns.
+    for (int skip : {0, 1}) {
+      CAPTURE(skip);
+      auto in = full({64, 32}, 3.0f);
+      eval(in);
+      synchronize();
+      std::weak_ptr<array::Data> weak_in = in.data_shared_ptr();
+      auto out = matmul(in, w);
+      in = array(0.0f);
+      REQUIRE_FALSE(weak_in.expired());
+
+      completed_handler_failed = false;
+      fail_completed_handler_skip = skip;
+      fail_completed_handler_repeats = 10;
+      fail_completed_handler = true;
+      CHECK_THROWS_AS(async_eval(out), std::bad_alloc);
+      fail_completed_handler = false;
+      fail_completed_handler_repeats = 1;
+      CHECK(completed_handler_failed);
+
+      // The encoder must still hold the retained input buffer for the retry.
+      CHECK_FALSE(weak_in.expired());
+
+      // Retrying commits the queued work and produces the exact output.
+      CHECK_EQ(sum(out).item<float>(), expected);
+      synchronize();
+      CHECK(weak_in.expired());
+    }
+  }
+
+  // Also sweep every operator new site in async_eval with an input whose only
+  // owner after detach is the encoder's pending_retained_ list.
+  for (long n = 1;; ++n) {
+    CAPTURE(n);
+    auto in = full({64, 32}, 3.0f);
+    eval(in);
+    synchronize();
+    std::weak_ptr<array::Data> weak_in = in.data_shared_ptr();
+    auto out = matmul(in, w);
+    in = array(0.0f);
+    REQUIRE_FALSE(weak_in.expired());
+
+    fired = false;
+    bool threw = false;
+    countdown = n;
+    try {
+      async_eval(out);
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    countdown = 0;
+    CHECK_EQ(threw, fired);
+    // If eval_impl's cleanup did not already commit and synchronize out, the
+    // encoder must still hold the retained input buffer for the retry.
+    if (threw && !out.is_available()) {
+      CHECK_FALSE(weak_in.expired());
+    }
+
+    CHECK_EQ(sum(out).item<float>(), expected);
+    synchronize();
+    CHECK(weak_in.expired());
+    if (!fired) {
+      break;
+    }
+  }
+}
+
+TEST_CASE(
+    "failed threshold-triggered commit does not strand scheduler tasks") {
+  auto s = default_stream(Device::gpu);
+  synchronize(s);
+
+  auto x = ones({64, 64}, float32, s);
+  eval(x);
+  synchronize(s);
+  const float expected = 64.0f * 64.0f * (std::exp(1.0f) + 1.0f);
+
+  // Force gpu::eval() to hit encoder.needs_commit() on the second op of a
+  // two-op chain (buffer_ops_ == 2 > 1).
+  config::ScopedUpdate cfg({{"MLX_MAX_OPS_PER_BUFFER", 1}});
+
+  auto verify_zero_active_tasks_and_memory_pressure_progress = [&]() {
+    synchronize(s);
+    {
+      auto prev_limit = set_memory_limit(1);
+      struct MemoryLimitGuard {
+        size_t prev;
+        ~MemoryLimitGuard() {
+          set_memory_limit(prev);
+        }
+      } mem_guard{prev_limit};
+      REQUIRE(allocator::over_memory_limit());
+
+      // If a task were stranded (n_active_tasks > 0), wait_for_capacity and
+      // the subsequent eval under memory pressure would spin forever.
+      size_t task_waits = 0;
+      size_t memory_waits = 0;
+      double wait_ms = 0.0;
+      scheduler::wait_for_capacity({}, task_waits, memory_waits, wait_ms);
+      CHECK_EQ(task_waits, 0);
+      CHECK_EQ(memory_waits, 0);
+
+      auto z = add(exp(x, s), x, s);
+      eval(z);
+      CHECK_EQ(sum(z, s).item<float>(), doctest::Approx(expected));
+      synchronize(s);
+    }
+  };
+
+  auto verify_exact_zero_active_tasks = [&]() {
+    synchronize(s);
+    // MAX_ACTIVE_TASKS is 10: adding 10 must not wait (n <= 0), and adding an
+    // 11th must block until completed (n >= 0), proving n == 0 exactly.
+    std::vector<std::unique_ptr<scheduler::ActiveTask>> tasks;
+    tasks.reserve(11);
+    for (int i = 0; i < 10; ++i) {
+      tasks.push_back(std::make_unique<scheduler::ActiveTask>(s));
+    }
+    size_t task_waits = 0;
+    size_t memory_waits = 0;
+    double wait_ms = 0.0;
+    scheduler::wait_for_capacity({}, task_waits, memory_waits, wait_ms);
+    CHECK_EQ(task_waits, 0);
+    CHECK_EQ(memory_waits, 0);
+
+    tasks.push_back(std::make_unique<scheduler::ActiveTask>(s));
+    std::atomic<bool> returned{false};
+    std::thread waiter([&] {
+      scheduler::wait_for_capacity({});
+      returned = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    CHECK_FALSE(returned.load());
+    tasks.pop_back();
+    waiter.join();
+    CHECK(returned.load());
+  };
+
+  // 1. Fail commit()'s addCompletedHandler after end_encoding() succeeds.
+  {
+    FailingAddCompletedHandler failing;
+    auto y = add(exp(x, s), x, s);
+    completed_handler_failed = false;
+    fail_completed_handler_skip = 1;
+    fail_completed_handler_repeats = 1;
+    fail_completed_handler = true;
+    CHECK_THROWS_AS(async_eval(y), std::bad_alloc);
+    fail_completed_handler = false;
+    CHECK(completed_handler_failed);
+    // Verify the failure occurred inside gpu::eval()'s threshold commit (after
+    // eval_gpu marked y evaluated, before eval_impl ran y.detach()).
+    CHECK_EQ(y.status(), array::Status::evaluated);
+    CHECK(y.has_primitive());
+    verify_zero_active_tasks_and_memory_pressure_progress();
+    verify_exact_zero_active_tasks();
+  }
+
+  // 2. Fail making the next command buffer during the threshold commit.
+  {
+    FailingNewBuffer failing;
+    for (auto failure : {Failure::returns_nil, Failure::throws}) {
+      CAPTURE(static_cast<int>(failure));
+      auto y = add(exp(x, s), x, s);
+      next_buffer_failure = failure;
+      CHECK_THROWS(async_eval(y));
+      CHECK(next_buffer_failure == Failure::none);
+      next_buffer_failure = Failure::none;
+      CHECK_EQ(y.status(), array::Status::evaluated);
+      CHECK(y.has_primitive());
+      verify_zero_active_tasks_and_memory_pressure_progress();
+    }
+    verify_exact_zero_active_tasks();
+  }
+
+  // 3. Sweep every operator new site on the threshold-triggered commit path
+  //    (including std::make_shared<CommitPayload>()).
+  for (long n = 1;; ++n) {
+    CAPTURE(n);
+    auto y = add(exp(x, s), x, s);
+    fired = false;
+    bool threw = false;
+    countdown = n;
+    try {
+      async_eval(y);
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    countdown = 0;
+    CHECK_EQ(threw, fired);
+    verify_zero_active_tasks_and_memory_pressure_progress();
+    if (!fired) {
+      break;
+    }
+  }
+  verify_exact_zero_active_tasks();
 }
